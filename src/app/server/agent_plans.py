@@ -103,7 +103,7 @@ _ALLOWED_STATUS_TRANSITIONS: dict[PlanStatus, frozenset[PlanStatus]] = {
         }
     ),
     PlanStatus.READY_FOR_PDF: frozenset(
-        {PlanStatus.COMPLETED, PlanStatus.STALE, PlanStatus.FAILED, PlanStatus.CANCELLED}
+        {PlanStatus.AWAITING_APPROVAL, PlanStatus.COMPLETED, PlanStatus.STALE, PlanStatus.FAILED, PlanStatus.CANCELLED}
     ),
     PlanStatus.COMPLETED: frozenset(),
     PlanStatus.STALE: frozenset(),

@@ -3,17 +3,21 @@ command:
   - "app.py"
 
 env:
+  - name: AGENTIC_CPQ_AGENT_RUNTIME
+    value: "agentbricks"
   - name: AGENTIC_CPQ_AGENT_PREFIX
-    value: "hs-cpq"
+    value: "agentic-cpq"
   - name: AGENTIC_CPQ_AGENT_MODEL
     valueFrom: quote-agent-model
   - name: AGENTIC_CPQ_USE_MOCK_FALLBACK
     value: "false"
   - name: AGENTIC_CPQ_AGENT_TIMEOUT_SECONDS
-    value: "110"
+    value: "360"
   - name: AGENTIC_CPQ_DEFAULT_ACCOUNT_ID
     value: "acct-riverfront"
   - name: AGENTIC_CPQ_MANAGER_EMAILS
+    value: "pavan.naidu@databricks.com"
+  - name: AGENTIC_CPQ_VP_EMAILS
     value: "pavan.naidu@databricks.com"
   - name: AGENTIC_CPQ_FOLLOWUP_ENDPOINT
     valueFrom: followup-model

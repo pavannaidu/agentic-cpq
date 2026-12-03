@@ -1,14 +1,14 @@
 resources:
   apps:
     seller_demo_app:
-      name: ${var.app_name_prefix}-${bundle.target}
+      name: ${var.app_name}
       description: Agentic CPQ with an in-process OpenAI Agents SDK assistant.
       source_code_path: ../src/app
       resources:
         - name: lakebase
-          database:
-            instance_name: ${var.lakebase_instance}
-            database_name: ${var.lakebase_database}
+          postgres:
+            branch: ${var.postgres_branch}
+            database: ${var.postgres_database}
             permission: CAN_CONNECT_AND_CREATE
         - name: agent-warehouse
           description: SQL warehouse used by the in-process agent's Genie tool.
@@ -38,5 +38,9 @@ resources:
         - name: plan-confirmation-secret
           secret:
             scope: pavan_naidu
-            key: hs-cpq-plan-confirmation-secret
+            key: agentic-cpq-plan-confirmation-secret
             permission: READ
+        - name: agentbricks-trace-experiment
+          experiment:
+            experiment_id: ${var.trace_experiment_id}
+            permission: CAN_EDIT

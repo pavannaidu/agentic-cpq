@@ -26,13 +26,17 @@ interface WorkspaceHeaderProps {
   allowedRoles: ViewRole[];
   dark: boolean;
   busy?: boolean;
+  agentBusy?: boolean;
   onAccountChange: (accountId: string) => void;
   onRoleChange: (role: ViewRole) => void;
   onOpenAdmin: () => void;
   onNewQuote: () => void;
   newQuoteDisabled?: boolean;
   onHistory: () => void;
+  historyDisabled?: boolean;
   onToggleTheme: () => void;
+  onCreateAccount?: () => void;
+  onEditAccount?: () => void;
 }
 
 export function WorkspaceHeader({
@@ -43,13 +47,17 @@ export function WorkspaceHeader({
   allowedRoles,
   dark,
   busy,
+  agentBusy,
   onAccountChange,
   onRoleChange,
   onOpenAdmin,
   onNewQuote,
   newQuoteDisabled,
   onHistory,
+  historyDisabled = false,
   onToggleTheme,
+  onCreateAccount,
+  onEditAccount,
 }: WorkspaceHeaderProps) {
   const displayName = user?.username || user?.email || "Signed in";
   const initials = displayName
@@ -63,7 +71,7 @@ export function WorkspaceHeader({
   const changeRole = (value: string) => {
     if (
       !busy
-      && (value === "seller" || value === "manager")
+      && (value === "seller" || value === "manager" || value === "vp")
       && roleOptions.includes(value)
       && value !== role
     ) {
@@ -83,7 +91,10 @@ export function WorkspaceHeader({
             accounts={accounts}
             accountId={accountId}
             busy={busy}
+            managementDisabled={agentBusy}
             onAccountChange={onAccountChange}
+            onCreateAccount={onCreateAccount}
+            onEditAccount={onEditAccount}
           />
         </div>
       </div>
@@ -97,7 +108,7 @@ export function WorkspaceHeader({
               onClick={onNewQuote}
               className="new-quote-button"
               aria-label="New quote"
-              disabled={busy || newQuoteDisabled}
+              disabled={busy || agentBusy || newQuoteDisabled}
             >
               <FilePlus2 aria-hidden="true" />
               <span>New quote</span>
@@ -106,7 +117,7 @@ export function WorkspaceHeader({
           <TooltipContent>Start a new quote</TooltipContent>
         </Tooltip>
 
-        <Button type="button" variant="outline" onClick={onHistory} className="history-button" aria-label="Open quote history" disabled={busy}>
+        <Button type="button" variant="outline" onClick={onHistory} className="history-button" aria-label="Open quote history" disabled={historyDisabled}>
           <History aria-hidden="true" />
           <span>History</span>
         </Button>
@@ -149,12 +160,12 @@ export function WorkspaceHeader({
               ))}
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={onToggleTheme} disabled={busy}>
+            <DropdownMenuItem onSelect={onToggleTheme}>
               {dark ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
               {dark ? "Light theme" : "Dark theme"}
             </DropdownMenuItem>
             {user?.can_manage && (
-              <DropdownMenuItem onSelect={onOpenAdmin} disabled={busy}>
+              <DropdownMenuItem onSelect={onOpenAdmin} disabled={busy || agentBusy}>
                 <Settings2 aria-hidden="true" />
                 Workspace settings
               </DropdownMenuItem>
@@ -163,7 +174,7 @@ export function WorkspaceHeader({
             <DropdownMenuItem asChild>
               <a href="/info">
                 <Info aria-hidden="true" />
-                About Agentic CPQ
+                User guide
               </a>
             </DropdownMenuItem>
           </DropdownMenuContent>
@@ -178,5 +189,5 @@ function firstName(value: string): string {
 }
 
 function roleName(role: ViewRole): string {
-  return role === "manager" ? "Manager" : "Seller";
+  return role === "vp" ? "Regional VP" : role === "manager" ? "Manager" : "Seller";
 }

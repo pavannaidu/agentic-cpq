@@ -64,7 +64,7 @@ def test_agent_stream_keeps_progress_cancellation_and_blocking_fallback() -> Non
     assert "new AbortController()" in app
     assert "controllerRef.current?.abort()" in app
     assert "setStages((current) => updateStages" in app
-    assert "if (!received && !controller.signal.aborted)" in app
+    assert "if (!received && !controller.signal.aborted && scope === draftScopeRef.current)" in app
     assert "await api.agentQuery(request, controller.signal)" in app
     assert 'Accept: "text/event-stream"' in api
     assert "response.body.getReader()" in api

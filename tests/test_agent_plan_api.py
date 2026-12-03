@@ -207,10 +207,76 @@ def test_plan_apply_is_confirmed_idempotent_and_cannot_use_legacy_bypass(plan_ap
     assert applied.json()["order"]["version"] == 1
     assert repeated.json()["order"]["version"] == 1
     assert applied.json()["plan"]["status"] == "ready_for_pdf"
+    assert applied.json()["order"]["undo_available"] is True
     assert sum(
         action.action_type == "scenario_applied"
         for action in memory_store.list_plan_actions(plan["plan_id"])
     ) == 1
+
+
+def _apply_for_undo(client, draft, plan):
+    confirmation = plan["action_proposal"]["confirmation"]
+    response = client.post(
+        f"/api/agent/plans/{plan['plan_id']}/confirm-apply",
+        json={
+            "expected_plan_revision": plan["revision"],
+            "expected_draft_version": draft["version"],
+            "confirmation_token": confirmation["token"],
+            "idempotency_key": confirmation["idempotency_key"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["order"]
+
+
+def test_undo_api_restores_applied_quote_once_and_survives_reload(plan_api):
+    client, _, memory = plan_api
+    draft = _create_draft(client)
+    plan = _stream_plan(client, draft)
+    applied = _apply_for_undo(client, draft, plan)
+    url = f"/api/draft-orders/{draft['draft_order_id']}"
+    read = client.get(url).json()
+    assert read["undo_available"] is True
+    assert "before_order" not in read
+    request = {"expected_version": applied["version"], "idempotency_key": str(uuid4())}
+    undone = client.post(f"{url}/undo-agent-edit", json=request)
+    repeated = client.post(f"{url}/undo-agent-edit", json=request)
+    assert undone.status_code == repeated.status_code == 200
+    assert undone.json()["already_undone"] is False
+    assert repeated.json()["already_undone"] is True
+    assert undone.json()["order"]["line_items"] == []
+    assert undone.json()["order"]["version"] == applied["version"] + 1
+    assert undone.json()["order"]["undo_available"] is False
+    assert memory.get_active_plan(draft["draft_order_id"]) is None
+    assert client.get(url).json()["undo_available"] is False
+
+
+def test_undo_api_rejects_stale_version_and_foreign_actor(plan_api):
+    client, _, memory = plan_api
+    draft = _create_draft(client)
+    applied = _apply_for_undo(client, draft, _stream_plan(client, draft))
+    url = f"/api/draft-orders/{draft['draft_order_id']}/undo-agent-edit"
+    foreign = client.post(url, json={"expected_version": applied["version"], "idempotency_key": str(uuid4())}, headers={"x-forwarded-email": "other@example.invalid"})
+    assert foreign.status_code == 403
+    stale = client.post(url, json={"expected_version": draft["version"], "idempotency_key": str(uuid4())})
+    assert stale.status_code == 409
+    assert memory.get(draft["draft_order_id"]).version == applied["version"]
+
+
+def test_new_goal_supersedes_applied_plan_and_keeps_undo_until_next_apply(plan_api):
+    client, planner, memory = plan_api
+    draft = _create_draft(client)
+    first = _stream_plan(client, draft)
+    applied = _apply_for_undo(client, draft, first)
+    planner.quantity = 2
+    second = _stream_plan(client, applied)
+    assert second["plan_id"] != first["plan_id"]
+    assert second["status"] == "ready"
+    assert memory.get_plan(first["plan_id"]).status == PlanStatus.STALE
+    read = client.get(f"/api/draft-orders/{draft['draft_order_id']}").json()
+    assert read["undo_available"] is True
+    assert read["version"] == applied["version"]
+    assert read["line_items"] == applied["line_items"]
 
 
 def test_confirm_pdf_completes_plan_and_is_idempotent(plan_api) -> None:
@@ -311,7 +377,7 @@ def test_needs_input_plan_resumes_in_place(plan_api, monkeypatch) -> None:
     assert memory_store.get_active_plan(plan["draft_order_id"]).plan_id == plan["plan_id"]
 
 
-def test_blocking_query_is_plan_aware_and_conflicts_with_current_active_plan(plan_api) -> None:
+def test_new_goal_replaces_ready_proposal_without_changing_quote(plan_api) -> None:
     client, planner, memory_store = plan_api
     draft = _create_draft(client)
     request = {
@@ -326,9 +392,28 @@ def test_blocking_query_is_plan_aware_and_conflicts_with_current_active_plan(pla
     assert first.status_code == 200
     assert first.json()["status"] == "ready"
     assert memory_store.get_active_plan(draft["draft_order_id"]) is not None
-    assert second.status_code == 409
-    assert "resume or cancel" in second.json()["detail"]
-    assert len(planner.calls) == 1
+    assert second.status_code == 200
+    assert second.json()["plan_id"] != first.json()["plan_id"]
+    assert memory_store.get_plan(first.json()["plan_id"]).status == PlanStatus.STALE
+    assert memory_store.get(draft["draft_order_id"]).version == draft["version"]
+    assert len(planner.calls) == 2
+
+
+def test_new_goal_cannot_replace_request_still_planning(plan_api):
+    client, planner, memory_store = plan_api
+    draft = _create_draft(client)
+    active = memory_store.create_plan(QuotePlan(
+        account_id=draft["account_id"], draft_order_id=draft["draft_order_id"],
+        draft_version=draft["version"], goal="Build a quote", status=PlanStatus.PLANNING,
+    ), "local-seller@example.invalid")
+    response = client.post("/api/agent/query", json={
+        "query": "Build another quote", "draft_order_id": draft["draft_order_id"],
+        "expected_revision": draft["version"],
+    })
+    assert response.status_code == 409
+    assert "still running" in response.json()["detail"]
+    assert memory_store.get_active_plan(draft["draft_order_id"]).plan_id == active.plan_id
+    assert planner.calls == []
 
 
 def test_stale_plan_is_auto_retired_without_prior_get(plan_api) -> None:
@@ -426,6 +511,41 @@ def test_approval_gate_blocks_pdf_and_post_apply_cancel(plan_api, monkeypatch) -
     )
     assert cancel.status_code == 409
     assert memory_store.get_plan(plan["plan_id"]).status == PlanStatus.AWAITING_APPROVAL
+
+
+def test_real_approval_resumes_signed_plan_pdf_flow(plan_api, monkeypatch) -> None:
+    client, _, memory_store = plan_api
+    monkeypatch.setattr(main.settings, "vp_email_allowlist", frozenset({"local-seller@example.invalid"}), raising=False)
+    monkeypatch.setattr(main, "agent_client", FakePlanner(quantity=20))
+    draft = _create_draft(client)
+    plan = _stream_plan(client, draft)
+    confirmation = plan["action_proposal"]["confirmation"]
+    applied = client.post(f"/api/agent/plans/{plan['plan_id']}/confirm-apply", json={
+        "expected_plan_revision": plan["revision"], "expected_draft_version": draft["version"],
+        "confirmation_token": confirmation["token"], "idempotency_key": confirmation["idempotency_key"],
+    }).json()
+    order = applied["order"]
+    assert applied["plan"]["status"] == "awaiting_approval"
+    requested = client.post(f"/api/draft-orders/{draft['draft_order_id']}/approval-requests", json={
+        "expected_version": order["version"], "note": "Regional expansion",
+    })
+    assert requested.status_code == 200, requested.text
+    order = requested.json()
+    role = order["approval"]["required_role"]
+    approved = client.post(f"/api/approval-requests/{order['approval']['request_id']}/decision", json={
+        "expected_version": order["version"], "decision": "approved", "decision_role": role, "view_role": role,
+    })
+    assert approved.status_code == 200, approved.text
+    ready = client.get(f"/api/draft-orders/{draft['draft_order_id']}/agent-plan").json()
+    assert ready["status"] == "ready_for_pdf"
+    confirmation = ready["action_proposal"]["confirmation"]
+    generated = client.post(f"/api/agent/plans/{plan['plan_id']}/confirm-pdf", json={
+        "expected_plan_revision": ready["revision"], "expected_draft_version": order["version"],
+        "confirmation_token": confirmation["token"], "idempotency_key": confirmation["idempotency_key"],
+    })
+    assert generated.status_code == 200, generated.text
+    assert generated.json()["order"]["approval"]["status"] == "approved"
+    assert memory_store.get(draft["draft_order_id"]).status == "quote-created"
 
 
 def test_confirm_apply_recovers_write_completed_before_action_audit(plan_api) -> None:

@@ -1,10 +1,14 @@
 import type {
   Account,
+  AccountWrite,
+  ApprovalDecision,
+  ApprovalRequestItem,
   AdminSettings,
   AgentIntent,
   AgentStreamEvent,
   BootstrapState,
   CurrentUser,
+  CustomerStatus,
   DraftLineItem,
   DraftOrder,
   FollowupSuggestionsResponse,
@@ -13,7 +17,11 @@ import type {
   Product,
   QuotePlan,
   QuotePdfSettings,
+  QuoteDetails,
   Recommendation,
+  QuoteThread,
+  ThreadHistoryPage,
+  ThreadListPage,
   ViewRole,
 } from "./types";
 
@@ -29,7 +37,7 @@ export interface SearchResponse<T> {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly relatedAccountId?: string) {
     super(message);
   }
 }
@@ -42,9 +50,13 @@ export async function fetchJson<T>(url: string, init: RequestInit = {}): Promise
   if (!response.ok) {
     let message = await response.text();
     try {
-      const payload = JSON.parse(message) as { detail?: string };
+      const payload = JSON.parse(message) as { detail?: string | { message?: string; code?: string; account_id?: string } };
+      if (payload.detail && typeof payload.detail === "object") {
+        throw new ApiError(payload.detail.message || "This action could not be completed.", response.status, payload.detail.code, payload.detail.account_id);
+      }
       message = payload.detail ?? message;
-    } catch {
+    } catch (cause) {
+      if (cause instanceof ApiError) throw cause;
       // Retain the public response text.
     }
     throw new ApiError(message || `Request failed (${response.status})`, response.status);
@@ -77,9 +89,47 @@ export function quotePdfUrl(draftId: string, role: ViewRole, download = false): 
   return `/api/draft-orders/${encodeURIComponent(draftId)}/quote.pdf?${params.toString()}`;
 }
 
+export function quoteHandoffUrl(draftId: string): string {
+  return `/api/draft-orders/${encodeURIComponent(draftId)}/handoff`;
+}
+
 export const api = {
   bootstrap: () => fetchJson<BootstrapState>("/api/bootstrap-state"),
   me: () => fetchJson<CurrentUser>("/api/me"),
+  createAccount: (account: AccountWrite) => fetchJson<Account>("/api/accounts", { method: "POST", body: JSON.stringify(account) }),
+  updateAccount: (accountId: string, account: AccountWrite) => fetchJson<Account>(`/api/accounts/${encodeURIComponent(accountId)}`, { method: "PATCH", body: JSON.stringify(account) }),
+  updateQuoteDetails: (draftId: string, details: QuoteDetails, expectedVersion: number, role: ViewRole) =>
+    fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}/details?view_role=${role}`, { method: "PUT", body: JSON.stringify({ ...details, expected_version: expectedVersion, view_role: role }) }),
+  requestApproval: (draftId: string, note: string, expectedVersion: number, role: ViewRole) =>
+    fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}/approval-requests?view_role=${role}`, { method: "POST", body: JSON.stringify({ expected_version: expectedVersion, note, view_role: role }) }),
+  approvalRequests: (role: ViewRole) => fetchJson<{ items: ApprovalRequestItem[]; allowed_roles: ViewRole[] }>(`/api/approval-requests?view_role=${role}`),
+  decideApproval: (requestId: string, decision: ApprovalDecision, note: string, expectedVersion: number, role: "manager" | "vp") =>
+    fetchJson<DraftOrder>(`/api/approval-requests/${encodeURIComponent(requestId)}/decision`, { method: "POST", body: JSON.stringify({ decision, decision_role: role, view_role: role, note, expected_version: expectedVersion }) }),
+  updateCustomerStatus: (draftId: string, status: Exclude<CustomerStatus, "not_sent">, poReference: string, expectedVersion: number, role: ViewRole) =>
+    fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}/customer-status?view_role=${role}`, { method: "POST", body: JSON.stringify({ status, po_reference: poReference, expected_version: expectedVersion, view_role: role }) }),
+  downloadHandoff: async (draftId: string) => {
+    const response = await fetch(quoteHandoffUrl(draftId), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) {
+      let message = await response.text();
+      let code: string | undefined;
+      try {
+        const payload = JSON.parse(message) as { detail?: string | { message?: string; code?: string } };
+        if (typeof payload.detail === "string") message = payload.detail;
+        else if (payload.detail) { message = payload.detail.message || "The order handoff could not be downloaded."; code = payload.detail.code; }
+      } catch {
+        // Retain the public response text.
+      }
+      throw new ApiError(message || `Request failed (${response.status})`, response.status, code);
+    }
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const suppliedName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+    const basename = suppliedName?.split(/[\\/]/).pop() || `handoff-${draftId}`;
+    const safeStem = basename.replace(/\.json$/i, "").replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "").slice(0, 180);
+    return { blob: await response.blob(), filename: `${safeStem || "order-handoff"}.json` };
+  },
   getAdminSettings: () => fetchJson<AdminSettings>("/api/admin/settings"),
   updateAdminSettings: (settings: AdminSettings) =>
     fetchJson<AdminSettings>("/api/admin/settings", {
@@ -114,10 +164,27 @@ export const api = {
     fetchJson<{ draft: DraftOrder | null }>(`/api/draft-orders/resume?account_id=${encodeURIComponent(accountId)}&view_role=${role}`),
   getDraft: (draftId: string, role: ViewRole) =>
     fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}?view_role=${role}`),
+  threads: (draftId: string, role: ViewRole, beforeThreadId?: string) => {
+    const params = new URLSearchParams({ view_role: role, limit: "50" });
+    if (beforeThreadId) params.set("before_thread_id", beforeThreadId);
+    return fetchJson<ThreadListPage>(`/api/draft-orders/${encodeURIComponent(draftId)}/threads?${params.toString()}`);
+  },
+  createThread: (draftId: string, role: ViewRole) =>
+    fetchJson<{ thread: QuoteThread }>(`/api/draft-orders/${encodeURIComponent(draftId)}/threads?view_role=${role}`, { method: "POST" }),
+  thread: (draftId: string, threadId: string, role: ViewRole, beforeId?: number) => {
+    const params = new URLSearchParams({ view_role: role, limit: "50" });
+    if (beforeId != null) params.set("before_id", String(beforeId));
+    return fetchJson<ThreadHistoryPage>(`/api/draft-orders/${encodeURIComponent(draftId)}/threads/${encodeURIComponent(threadId)}?${params.toString()}`);
+  },
   createRevision: (draftId: string, role: ViewRole) =>
     fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}/revisions`, {
       method: "POST",
       body: JSON.stringify({ view_role: role }),
+    }),
+  undoAgentEdit: (draftId: string, request: UndoAgentEditRequest) =>
+    fetchJson<{ order: DraftOrder; already_undone: boolean }>(`/api/draft-orders/${encodeURIComponent(draftId)}/undo-agent-edit`, {
+      method: "POST",
+      body: JSON.stringify(request),
     }),
   patchDraft: (draftId: string, lines: DraftLineItem[], role: ViewRole, expectedVersion?: number) =>
     fetchJson<DraftOrder>(`/api/draft-orders/${encodeURIComponent(draftId)}`, {
@@ -142,23 +209,31 @@ export const api = {
     });
     if (!response.ok) {
       let message = await response.text();
+      let code: string | undefined;
       try {
-        const payload = JSON.parse(message) as { detail?: string };
-        message = payload.detail ?? message;
+        const payload = JSON.parse(message) as { detail?: string | { message?: string; code?: string } };
+        if (typeof payload.detail === "string") message = payload.detail;
+        else if (payload.detail) { message = payload.detail.message || "The quote PDF could not be generated."; code = payload.detail.code; }
       } catch {
         // Retain the public response text.
       }
-      throw new ApiError(message || `Request failed (${response.status})`, response.status);
+      throw new ApiError(message || `Request failed (${response.status})`, response.status, code);
     }
     const disposition = response.headers.get("Content-Disposition") ?? "";
     const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] || `quote-${draftId}.pdf`;
     return { blob: await response.blob(), filename };
   },
-  history: (accountId: string, role: ViewRole) => fetchJson<HistoryResponse>(`/api/history?account_id=${encodeURIComponent(accountId)}&view_role=${role}`),
+  history: (accountId: string, role: ViewRole, filters?: { q?: string; status?: string; approval_status?: string }) => {
+    const params = new URLSearchParams({ account_id: accountId, view_role: role });
+    for (const [key, value] of Object.entries(filters ?? {})) if (value) params.set(key, value);
+    return fetchJson<HistoryResponse>(`/api/history?${params.toString()}`);
+  },
   deleteDraft: (draftId: string) => fetchJson<{ deleted: boolean }>(`/api/draft-orders/${encodeURIComponent(draftId)}`, { method: "DELETE" }),
-  products: (query: string, role: ViewRole = "seller", signal?: AbortSignal) =>
+  products: (query: string, role: ViewRole = "seller", signal?: AbortSignal, context?: { accountId?: string; draftId?: string }) =>
     fetchJson<SearchResponse<Product>>(
-      `/api/products/search?q=${encodeURIComponent(query)}&view_role=${role}`,
+      `/api/products/search?q=${encodeURIComponent(query)}&view_role=${role}`
+        + (context?.accountId ? `&account_id=${encodeURIComponent(context.accountId)}` : "")
+        + (context?.draftId ? `&draft_order_id=${encodeURIComponent(context.draftId)}` : ""),
       { signal },
     ),
   accounts: (query: string, signal?: AbortSignal) =>
@@ -166,18 +241,18 @@ export const api = {
       `/api/accounts/search?q=${encodeURIComponent(query)}`,
       { signal },
     ),
-  recommendationForRole: (draftId: string, role: ViewRole) =>
+  recommendationForRole: (draftId: string, role: ViewRole, threadId?: string) =>
     fetchJson<Recommendation>("/api/recommendation/view", {
       method: "POST",
-      body: JSON.stringify({ draft_order_id: draftId, view_role: role }),
+      body: JSON.stringify({ draft_order_id: draftId, view_role: role, ...(threadId ? { conversation_thread_id: threadId } : {}) }),
     }),
   applyRecommendation: (draftId: string, recommendationId: string, expectedRevision: number, mode: "add" | "replace", role: ViewRole) =>
     fetchJson<{ order: DraftOrder; recommendation_id: string; revision: number; mode: string; already_applied: boolean }>(`/api/draft-orders/${encodeURIComponent(draftId)}/recommendations/apply`, {
       method: "POST",
       body: JSON.stringify({ recommendation_id: recommendationId, expected_revision: expectedRevision, mode, view_role: role }),
     }),
-  activePlan: (draftId: string, role: ViewRole) =>
-    fetchOptionalJson<QuotePlan>(`/api/draft-orders/${encodeURIComponent(draftId)}/agent-plan?view_role=${role}`),
+  activePlan: (draftId: string, role: ViewRole, threadId?: string) =>
+    fetchOptionalJson<QuotePlan>(`/api/draft-orders/${encodeURIComponent(draftId)}/agent-plan?view_role=${role}${threadId ? `&conversation_thread_id=${encodeURIComponent(threadId)}` : ""}`),
   selectPlanScenario: (planId: string, scenarioId: string, request: PlanMutationRequest) =>
     fetchJson<QuotePlan>(`/api/agent/plans/${encodeURIComponent(planId)}/scenarios/${encodeURIComponent(scenarioId)}/select`, {
       method: "POST",
@@ -203,13 +278,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(request),
     }),
-  followups: (draftId: string, accountId: string, role: ViewRole, signal?: AbortSignal) =>
+  followups: (draftId: string, accountId: string, role: ViewRole, signal?: AbortSignal, threadId?: string) =>
     fetchJson<FollowupSuggestionsResponse>("/api/followups", {
       method: "POST",
       body: JSON.stringify({
         draft_order_id: draftId,
         account_id: accountId,
         view_role: role,
+        ...(threadId ? { conversation_thread_id: threadId } : {}),
       }),
       signal,
     }),
@@ -222,11 +298,13 @@ export const api = {
 };
 
 export interface AgentRequest {
+  invocation_id?: string;
   query: string;
   intent: AgentIntent;
   account_id: string;
   view_role: ViewRole;
   draft_order_id: string;
+  conversation_thread_id?: string;
   current_order_lines: DraftLineItem[];
   conversation_history: Array<{ role: string; content: string }>;
   recommendation_context: Record<string, unknown>;
@@ -238,6 +316,13 @@ export interface PlanMutationRequest {
   expected_plan_revision: number;
   expected_draft_version: number;
   view_role: ViewRole;
+  conversation_thread_id?: string;
+}
+
+export interface UndoAgentEditRequest {
+  expected_version: number;
+  view_role: ViewRole;
+  idempotency_key: string;
 }
 
 export interface PlanConfirmApplyRequest extends PlanMutationRequest {
@@ -246,6 +331,7 @@ export interface PlanConfirmApplyRequest extends PlanMutationRequest {
 }
 
 export interface PlanResumeRequest extends PlanMutationRequest {
+  invocation_id?: string;
   input: string;
 }
 

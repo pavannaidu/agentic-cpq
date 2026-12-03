@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
@@ -230,6 +231,11 @@ class DraftOrder(BaseModel):
     revision_number: int = Field(default=1, ge=1)
     parent_draft_order_id: str | None = None
     source_quote_id: str | None = None
+    quote_details: dict[str, Any] = Field(default_factory=dict)
+    approval: dict[str, Any] = Field(default_factory=dict)
+    customer_status: str = "not_sent"
+    po_reference: str = ""
+    customer_status_at: str | None = None
 
 
 class QuotePdfSettings(BaseModel):
@@ -281,13 +287,21 @@ class ConversationTurn(BaseModel):
     content: str
 
 
+class ResumePlanOperation(BaseModel):
+    plan_id: str = Field(min_length=1)
+    expected_plan_revision: int = Field(ge=1)
+
+
 class SellerQueryRequest(BaseModel):
     query: str
+    invocation_id: UUID | None = None
+    resume_plan: ResumePlanOperation | None = None
     account_id: str | None = None
     view_role: str = "seller"
     intent: Literal["auto", "research", "build"] = "auto"
     genie_conversation_id: str | None = None
     draft_order_id: str | None = None
+    conversation_thread_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
     expected_revision: int | None = Field(default=None, ge=0)
     current_order_lines: list[DraftLineItem] = Field(default_factory=list)
     conversation_history: list[ConversationTurn] = Field(default_factory=list)
@@ -298,10 +312,12 @@ class PlanMutationRequest(BaseModel):
     expected_plan_revision: int = Field(ge=1)
     expected_draft_version: int = Field(ge=0)
     view_role: str = "seller"
+    conversation_thread_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
 
 
 class PlanResumeRequest(PlanMutationRequest):
     input: str = Field(min_length=1, max_length=4_000)
+    invocation_id: UUID | None = None
 
 
 class PlanConfirmRequest(PlanMutationRequest):
@@ -312,12 +328,22 @@ class PlanConfirmRequest(PlanMutationRequest):
 class RecommendationViewRequest(BaseModel):
     draft_order_id: str
     view_role: str = "seller"
+    conversation_thread_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
 
 
 class FollowupRequest(BaseModel):
     draft_order_id: str
     account_id: str | None = None
     view_role: str = "seller"
+    conversation_thread_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
+
+
+class UndoAgentEditRequest(BaseModel):
+    expected_version: int = Field(ge=0, strict=True)
+    view_role: str = "seller"
+    idempotency_key: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)
+    ]
 
 
 FollowupSuggestion = Annotated[

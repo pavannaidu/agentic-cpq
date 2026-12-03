@@ -13,7 +13,7 @@ import {
   PopoverTrigger,
   Skeleton,
 } from "@databricks/appkit-ui/react";
-import { Check, ChevronsUpDown } from "lucide-react";
+import { Check, ChevronsUpDown, Plus, Settings2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { Account } from "../types";
@@ -22,10 +22,13 @@ interface AccountComboboxProps {
   accounts: Account[];
   accountId: string;
   busy?: boolean;
+  managementDisabled?: boolean;
   onAccountChange: (accountId: string) => void;
+  onCreateAccount?: () => void;
+  onEditAccount?: () => void;
 }
 
-export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: AccountComboboxProps) {
+export function AccountCombobox({ accounts, accountId, busy, managementDisabled, onAccountChange, onCreateAccount, onEditAccount }: AccountComboboxProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [remote, setRemote] = useState<Account[] | null>(null);
@@ -93,6 +96,7 @@ export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: 
   }, [accounts, query, remote]);
 
   const choose = (nextAccountId: string) => {
+    if (busy) return;
     setOpen(false);
     setQuery("");
     if (nextAccountId !== accountId) onAccountChange(nextAccountId);
@@ -110,7 +114,7 @@ export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: 
           aria-expanded={open}
           className="account-picker-trigger"
           style={{ gridTemplateColumns: "minmax(0, 1fr) max-content" }}
-          disabled={busy || accounts.length === 0}
+          disabled={busy}
         >
           <span>{selected?.name || "Select an account"}</span>
           <ChevronsUpDown aria-hidden="true" />
@@ -118,7 +122,7 @@ export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: 
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className="account-picker-popover">
         <Command shouldFilter={false} label="Quote accounts">
-          <CommandInput value={query} onValueChange={changeQuery} placeholder="Search accounts…" />
+          <CommandInput value={query} onValueChange={changeQuery} placeholder="Search accounts…" disabled={busy} />
           <CommandList label="Account results">
             {error && (
               <Alert className="account-search-alert">
@@ -142,6 +146,7 @@ export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: 
                         value={account.account_id}
                         key={account.account_id}
                         onSelect={choose}
+                        disabled={busy}
                         className="account-result"
                       >
                         <Check data-selected={account.account_id === accountId || undefined} aria-hidden="true" />
@@ -156,6 +161,10 @@ export function AccountCombobox({ accounts, accountId, busy, onAccountChange }: 
               </>
             )}
           </CommandList>
+          {(onCreateAccount || onEditAccount) && <div className="account-picker-actions">
+            {onCreateAccount && <Button type="button" variant="ghost" size="sm" disabled={busy || managementDisabled} onClick={() => { setOpen(false); onCreateAccount(); }}><Plus aria-hidden="true" />New account</Button>}
+            {onEditAccount && selected && <Button type="button" variant="ghost" size="sm" disabled={busy || managementDisabled} onClick={() => { setOpen(false); onEditAccount(); }}><Settings2 aria-hidden="true" />Account details</Button>}
+          </div>}
         </Command>
       </PopoverContent>
     </Popover>

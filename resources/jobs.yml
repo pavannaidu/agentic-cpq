@@ -42,6 +42,8 @@ resources:
               - ${var.genie_guidance_volume}
               - --warehouse-id
               - ${var.warehouse_id}
+              - --genie-space-id
+              - ${var.genie_space_id}
               - --environment
               - ${bundle.target}
               - --agent-prefix

@@ -15,7 +15,7 @@ import {
   Skeleton,
   Spinner,
 } from "@databricks/appkit-ui/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { currency } from "../domain";
 import type { Product, ViewRole } from "../types";
@@ -24,11 +24,13 @@ interface ProductDialogProps {
   open: boolean;
   products: Product[];
   role: ViewRole;
+  accountId?: string;
+  draftId?: string;
   onOpenChange: (open: boolean) => void;
   onAdd: (product: Product) => Promise<void>;
 }
 
-export function ProductDialog({ open, products, role, onOpenChange, onAdd }: ProductDialogProps) {
+export function ProductDialog({ open, role, accountId, draftId, onOpenChange, onAdd }: ProductDialogProps) {
   const [query, setQuery] = useState("");
   const [remote, setRemote] = useState<Product[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -56,17 +58,18 @@ export function ProductDialog({ open, products, role, onOpenChange, onAdd }: Pro
     }
 
     const controller = new AbortController();
+    setRemote(null);
+    setLoading(true);
+    setSearchError("");
     const timer = window.setTimeout(() => {
-      setLoading(true);
-      setSearchError("");
-      void api.products(normalized, role, controller.signal)
+      void api.products(normalized, role, controller.signal, { accountId, draftId })
         .then((result) => {
           if (!controller.signal.aborted) setRemote(result.results);
         })
         .catch(() => {
           if (!controller.signal.aborted) {
             setRemote(null);
-            setSearchError("Search is temporarily limited. Showing available products.");
+            setSearchError("Catalog search is unavailable. Please try again.");
           }
         })
         .finally(() => {
@@ -78,29 +81,17 @@ export function ProductDialog({ open, products, role, onOpenChange, onAdd }: Pro
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [open, query, role]);
+  }, [open, query, role, accountId, draftId]);
 
   const changeQuery = (nextQuery: string) => {
     setQuery(nextQuery);
     setAddError("");
-    if (nextQuery.trim().length >= 2) {
-      setRemote(null);
-      setSearchError("");
-    }
+    setRemote(null);
+    setSearchError("");
+    setLoading(nextQuery.trim().length >= 2);
   };
 
-  const visibleProducts = useMemo(() => {
-    if (remote) return remote;
-    const normalized = query.trim().toLocaleLowerCase();
-    if (!normalized) return products.slice(0, 24);
-    return products
-      .filter((product) => (
-        `${product.sku} ${product.title} ${product.category} ${product.description ?? ""}`
-          .toLocaleLowerCase()
-          .includes(normalized)
-      ))
-      .slice(0, 24);
-  }, [products, query, remote]);
+  const visibleProducts = remote ?? [];
 
   const add = async (product: Product) => {
     setAddingSku(product.sku);
@@ -147,11 +138,13 @@ export function ProductDialog({ open, products, role, onOpenChange, onAdd }: Pro
               </div>
             ) : (
               <>
-                <CommandEmpty>
-                  {query.trim()
-                    ? "No catalog products match that search."
-                    : "No catalog products are available."}
-                </CommandEmpty>
+                {!searchError && (
+                  <CommandEmpty>
+                    {query.trim().length >= 2
+                      ? "No catalog products match that search."
+                      : "Enter at least 2 characters to search products."}
+                  </CommandEmpty>
+                )}
                 <CommandGroup>
                   {visibleProducts.map((product) => (
                     <CommandItem
@@ -165,6 +158,9 @@ export function ProductDialog({ open, products, role, onOpenChange, onAdd }: Pro
                       <div className="product-result-copy">
                         <strong>{product.title}</strong>
                         <span>{product.sku} · {product.category}</span>
+                        {Number(product.in_quote_quantity ?? 0) > 0 && (
+                          <span>On quote: {product.in_quote_quantity} · add 1</span>
+                        )}
                       </div>
                       <div className="product-result-meta">
                         {product.warranty_eligible && <span className="muted-copy">Care plan eligible</span>}

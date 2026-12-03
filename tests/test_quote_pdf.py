@@ -65,3 +65,20 @@ def test_quote_pdf_accepts_compact_branded_visibility_settings() -> None:
 
     assert document.startswith(b"%PDF-")
     assert len(document) > 2_000
+
+
+def test_quote_pdf_header_uses_frozen_custom_validity_date(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from server import quote_pdf
+    seen = []
+    paragraph = quote_pdf.Paragraph
+    def capture(text, *args, **kwargs):
+        seen.append(text)
+        return paragraph(text, *args, **kwargs)
+    monkeypatch.setattr(quote_pdf, "Paragraph", capture)
+    build_quote_pdf(quote_id="Q-VALID", order_id="draft-valid", revision_number=1,
+                    account={"name": "Clinic"}, seller_email="seller@example.com", line_items=[],
+                    generated_at=datetime(2030, 1, 1, tzinfo=UTC),
+                    commercial_details={"valid_until": "2030-02-15"})
+    assert "Valid through Feb 15, 2030" in seen
+    assert "Valid through Jan 31, 2030" not in seen

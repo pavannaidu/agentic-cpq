@@ -1,5 +1,5 @@
 import { TooltipProvider } from "@databricks/appkit-ui/react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DraftLineItem, DraftOrder } from "../types";
@@ -91,12 +91,12 @@ describe("QuotePanel empty state", () => {
     const { rerender } = render(<TestQuotePanel draft={populatedDraft} />);
 
     const filter = screen.getByRole("textbox", { name: "Filter quote lines" });
-    await user.type(filter, "Equipment");
-    await user.click(screen.getByRole("button", { name: "Approvals 51" }));
+    fireEvent.change(filter, { target: { value: "Equipment" } });
+    await user.click(screen.getByRole("button", { name: "Pricing flags 51" }));
     await user.click(screen.getByRole("button", { name: "Next quote line page" }));
 
     expect(filter).toHaveValue("Equipment");
-    expect(screen.getByRole("button", { name: "Approvals 51" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Pricing flags 51" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -109,7 +109,7 @@ describe("QuotePanel empty state", () => {
     );
 
     expect(screen.getByRole("textbox", { name: "Filter quote lines" })).toHaveValue("");
-    expect(screen.getByRole("button", { name: "Approvals 51" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Pricing flags 51" })).toHaveAttribute(
       "aria-pressed",
       "false",
     );

@@ -13,7 +13,7 @@ SENSITIVE_LINE_FIELDS = (
 )
 
 # View roles that are allowed to see supplier cost, margin, and overpayment dollars.
-PRIVILEGED_VIEW_ROLES = {"manager", "demo"}
+PRIVILEGED_VIEW_ROLES = {"manager", "vp", "demo"}
 _SENSITIVE_PROSE = re.compile(
     r"\b(?:buy[-\s]?side|costs?|cogs|floors?|gm|margins?|markups?|profits?|wholesale|"
     r"legacy[-\s]+(?:wholesale|supplier)[-\s]+cost|negotiated[-\s]+cost|"
@@ -330,6 +330,9 @@ def redact_quote_payload_for_view(
     if normalize_view_role(view_role) != "seller":
         return quote_payload
     redacted = copy.deepcopy(quote_payload)
+    # The internal approval digest input contains canonical economics. Public
+    # quote responses use the customer document and explicit approval evidence.
+    redacted.pop("commercial_snapshot", None)
     draft = redacted.get("quote_document")
     if not isinstance(draft, dict):
         # Compatibility for quote payloads created before the PDF workflow migration.

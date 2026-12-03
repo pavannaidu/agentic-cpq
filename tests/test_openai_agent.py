@@ -142,7 +142,7 @@ def test_plan_manager_keeps_ownership_and_exposes_only_a_bounded_specialist() ->
 
     assert [tool.name for tool in manager.tools] == ["analyze_quote_options"]
     assert client._plan_specialist is not None
-    assert [tool.name for tool in client._plan_specialist.tools] == ["genie_intelligence"]
+    assert [tool.name for tool in client._plan_specialist.tools] == ["genie_intelligence", "search_catalog", "preview_quote"]
     assert manager.handoffs == []
     assert client._plan_specialist.handoffs == []
 
@@ -1002,6 +1002,7 @@ def test_agent_input_is_bounded_application_owned_state() -> None:
     assert payload["current_quote"] == {
         "product_line_count": 1,
         "care_line_count": 0,
+        "care_pairs": [],
         "total": 1.0,
         "approval_required": False,
         "approval_count": 0,
@@ -1150,6 +1151,13 @@ def test_current_quote_line_approval_answer_is_application_owned() -> None:
 
 def test_general_approval_policy_question_is_not_overridden() -> None:
     assert _current_quote_approval_answer("What is the approval policy?", []) is None
+
+
+def test_multi_topic_quote_review_is_not_replaced_by_an_approval_only_answer() -> None:
+    assert _current_quote_approval_answer(
+        "Review the current quote total, Equipment Care coverage, and approval status before sending.",
+        [DraftLineItem(sku="EQUIP-CHAIR-500", title="Chair", category="equipment", unit_price=24_700)],
+    ) is None
 
 
 @pytest.mark.parametrize(

@@ -36,6 +36,76 @@ function recommendation(items: DraftLineItem[], applyMode: "add" | "replace" = "
 }
 
 describe("RecommendationCard", () => {
+  it.each([
+    { rationale: "Three core operatories with shared imaging.", rationaleCount: 0 },
+    { rationale: "Shared equipment stays at one for the clinic.", rationaleCount: 1 },
+  ])("uses a concise option title and keeps each distinct narrative once", ({ rationale, rationaleCount }) => {
+    const summary = "Three core operatories with shared imaging.";
+    render(<RecommendationCard
+      recommendation={{ ...recommendation([line("CORE", 500)]), summary, bundle_rationale: rationale }}
+      displayTitle="Essential"
+      currentLines={[]}
+      role="seller"
+      onApply={vi.fn(async () => undefined)}
+      onEvidence={vi.fn()}
+      evidence={EVIDENCE}
+    />);
+    expect(screen.getByRole("heading", { name: "Essential" })).toBeInTheDocument();
+    expect(screen.getAllByText(summary)).toHaveLength(1);
+    if (rationaleCount) expect(screen.getAllByText(rationale)).toHaveLength(1);
+  });
+
+  it("keeps the legacy summary title while suppressing an identical rationale", () => {
+    render(<RecommendationCard
+      recommendation={{ ...recommendation([line("CORE", 500)]), bundle_rationale: "A governed recommendation" }}
+      currentLines={[]}
+      role="seller"
+      onApply={vi.fn(async () => undefined)}
+      onEvidence={vi.fn()}
+      evidence={EVIDENCE}
+    />);
+    expect(screen.getByRole("heading", { name: "A governed recommendation" })).toBeInTheDocument();
+    expect(screen.getAllByText("A governed recommendation")).toHaveLength(1);
+  });
+
+  it.each([
+    { current: 54_340, proposed: 81_510, threshold: 80_000, label: "Becomes required", detail: "Required before PDF" },
+    { current: 54_340, proposed: 60_000, threshold: 50_000, label: "Still required", detail: "Required before PDF" },
+    { current: 81_510, proposed: 65_000, threshold: 80_000, label: "Cleared", detail: "No hold" },
+    { current: 81_510, proposed: 85_000, threshold: 90_000, label: "Clear", detail: "No hold" },
+  ])("shows $label with the configured $threshold whole-quote policy", ({ current, proposed, threshold, label, detail }) => {
+    render(
+      <RecommendationCard
+        recommendation={recommendation([line("CHAIR", proposed)], "replace")}
+        currentLines={[line("CHAIR", current)]}
+        approvalThreshold={threshold}
+        role="seller"
+        onApply={vi.fn(async () => undefined)}
+        onEvidence={vi.fn()}
+        evidence={EVIDENCE}
+      />,
+    );
+    expect(screen.getByText(label, { exact: true })).toBeInTheDocument();
+    expect(screen.getByText(detail, { exact: true })).toBeInTheDocument();
+  });
+
+  it("retains a line-level approval hold below the total threshold even when the scenario flag is false", () => {
+    render(
+      <RecommendationCard
+        recommendation={recommendation([line("NEW", 500)])}
+        currentLines={[{ ...line("HOLD", 1000), approval_required: true }]}
+        approvalThreshold={100_000}
+        requiresApproval={false}
+        role="seller"
+        onApply={vi.fn(async () => undefined)}
+        onEvidence={vi.fn()}
+        evidence={EVIDENCE}
+      />,
+    );
+    expect(screen.getByText("Still required")).toBeInTheDocument();
+    expect(screen.getByText("Required before PDF")).toBeInTheDocument();
+  });
+
   it("applies an additive recommendation and opens its evidence", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn(async () => undefined);

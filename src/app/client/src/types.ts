@@ -1,4 +1,4 @@
-export type ViewRole = "seller" | "manager";
+export type ViewRole = "seller" | "manager" | "vp";
 export type AgentIntent = "auto" | "research" | "build";
 
 export interface Account {
@@ -15,6 +15,19 @@ export interface Account {
   num_locations?: number;
   location_count?: number;
   annual_spend?: number;
+  primary_contact_name?: string;
+  primary_contact_email?: string;
+  primary_contact_phone?: string;
+  billing_address?: string;
+  shipping_address?: string;
+  site_name?: string;
+  industry?: string;
+  region?: string;
+  archived?: boolean;
+  version?: number;
+  contacts?: { name: string; email?: string; phone?: string; title?: string; is_primary?: boolean }[];
+  sites?: { name: string; address?: string; is_primary?: boolean }[];
+  profile?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -26,6 +39,8 @@ export interface Product {
   list_price?: number;
   description?: string;
   warranty_eligible?: boolean;
+  care_plan?: { sku: string; title: string; rate: number; unit_price: number } | null;
+  in_quote_quantity?: number;
   [key: string]: unknown;
 }
 
@@ -132,6 +147,86 @@ export interface DraftOrder {
   revision_number?: number;
   parent_draft_order_id?: string | null;
   source_quote_id?: string | null;
+  undo_available?: boolean;
+  undo_summary?: string | null;
+  conversation_history?: Array<{ role: "user" | "assistant"; content: string }>;
+  conversation_thread_id?: string | null;
+  has_active_plan?: boolean;
+  active_plan_thread_id?: string | null;
+  quote_details?: QuoteDetails;
+  approval?: QuoteApproval;
+  customer_status?: CustomerStatus;
+  po_reference?: string;
+  customer_status_at?: string | null;
+}
+
+export interface QuoteDetails {
+  quote_name: string;
+  project_reference: string;
+  customer_reference: string;
+  contact_name: string;
+  contact_email: string;
+  contact_phone: string;
+  bill_to: string;
+  ship_to: string;
+  valid_until: string;
+  requested_delivery: string;
+  payment_terms: string;
+  notes: string;
+}
+
+export type CustomerStatus = "not_sent" | "sent" | "accepted" | "declined";
+export type ApprovalDecision = "approved" | "rejected" | "changes_requested";
+export interface QuoteApproval {
+  status: "not_required" | "not_requested" | "pending" | "approved" | "rejected" | "changes_requested" | "stale";
+  required_role: "manager" | "vp" | null;
+  request_id?: string | null;
+  can_request: boolean;
+  can_decide: boolean;
+  requested_at?: string | null;
+  requested_by?: string | null;
+  request_note?: string;
+  note?: string;
+  decided_at?: string | null;
+  decided_by?: string | null;
+  decision_role?: "manager" | "vp" | null;
+  decision_note?: string;
+  snapshot_digest?: string;
+}
+
+export interface ApprovalRequestItem {
+  request_id: string;
+  draft_order_id: string;
+  account_id: string;
+  account_name: string;
+  quote_name: string;
+  total: number;
+  required_role: "manager" | "vp";
+  status: string;
+  requested_at: string;
+  requested_by: string;
+  note: string;
+  can_decide: boolean;
+  draft_version: number;
+}
+
+export interface AccountWrite {
+  account_name: string;
+  city?: string;
+  state?: string;
+  region?: string;
+  relationship_status?: string;
+  segment?: string;
+  industry?: string;
+  primary_contact_name?: string;
+  primary_contact_email?: string;
+  primary_contact_phone?: string;
+  billing_address?: string;
+  shipping_address?: string;
+  site_name?: string;
+  profile?: Record<string, unknown>;
+  archived?: boolean;
+  expected_version?: number;
 }
 
 export interface Recommendation {
@@ -267,11 +362,49 @@ export interface Evidence {
   partial?: boolean;
 }
 
-export type ConversationMessage =
-  | { id: string; role: "user"; kind: "text"; content: string }
-  | { id: string; role: "assistant"; kind: "answer"; content: string; evidence: Evidence; error?: boolean }
+export interface QuoteThread {
+  thread_id: string;
+  draft_order_id: string;
+  title: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ThreadMessage {
+  id: number;
+  thread_id?: string;
+  draft_order_id?: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at?: string;
+  author_email?: string | null;
+  author_name?: string | null;
+  author_role?: ViewRole | string | null;
+}
+
+export interface ThreadHistoryPage {
+  thread: QuoteThread;
+  messages: ThreadMessage[];
+  has_more: boolean;
+  next_before_id: number | null;
+  has_active_plan?: boolean;
+  active_plan_thread_id?: string | null;
+}
+
+export interface ThreadListPage {
+  items: QuoteThread[];
+  has_more: boolean;
+  next_before_id: string | null;
+}
+
+export type ConversationMessage = { createdAt?: string } & (
+  | { id: string; role: "user"; kind: "text"; content: string; authorEmail?: string | null; authorName?: string | null; authorRole?: string | null }
+  | { id: string; role: "assistant"; kind: "answer"; content: string; evidence?: Evidence; error?: boolean }
   | { id: string; role: "assistant"; kind: "recommendation"; recommendation: Recommendation; evidence: Evidence; applied?: boolean }
-  | { id: string; role: "assistant"; kind: "error"; content: string; retryPrompt?: string };
+  | { id: string; role: "assistant"; kind: "error"; content: string; retryPrompt?: string }
+);
 
 export interface AgentStage {
   key: string;
@@ -290,6 +423,12 @@ export interface HistoryItem {
   revision_number?: number;
   parent_draft_order_id?: string | null;
   source_quote_id?: string | null;
+  quote_name?: string;
+  quote_details?: QuoteDetails;
+  approval?: QuoteApproval;
+  approval_status?: QuoteApproval["status"];
+  customer_status?: CustomerStatus;
+  po_reference?: string;
 }
 
 export interface HistoryResponse {

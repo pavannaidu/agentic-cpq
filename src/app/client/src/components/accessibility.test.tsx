@@ -22,7 +22,7 @@ const APPROVAL_DRAFT: DraftOrder = {
 };
 
 describe("workspace accessibility", () => {
-  it("keeps the icon-only mobile history control named and disables context changes while busy", () => {
+  it("keeps named History browsing available while disabling context changes during Genie work", () => {
     render(
       <TooltipProvider>
         <WorkspaceHeader
@@ -43,7 +43,7 @@ describe("workspace accessibility", () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByRole("button", { name: "Open quote history" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open quote history" })).toBeEnabled();
     expect(screen.getByRole("combobox", { name: "Select quote account" })).toBeDisabled();
     expect(screen.queryByRole("combobox", { name: "Select quote view" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "User menu for Seller, Seller role" })).toBeEnabled();
@@ -73,12 +73,16 @@ describe("workspace accessibility", () => {
     expect(screen.getByRole("button", { name: "User menu for Manager, Seller role" })).toBeEnabled();
   });
 
-  it("exposes the reason an approval-blocked handoff is unavailable to keyboard users", () => {
+  it.each([
+    { reason: "approval", agentBusy: false, draft: APPROVAL_DRAFT, label: "Finalize quote unavailable: clear quote approvals first." },
+    { reason: "Genie work", agentBusy: true, draft: { ...APPROVAL_DRAFT, line_items: [{ ...APPROVAL_DRAFT.line_items[0], approval_required: false }] }, label: "Finalize quote unavailable: wait for Genie to finish." },
+  ])("exposes the $reason finalization hold to keyboard users", ({ agentBusy, draft, label }) => {
     render(
       <TooltipProvider>
         <QuotePanel
           account={{ account_id: "account-1", name: "River Dental" }}
-          draft={APPROVAL_DRAFT}
+          draft={draft}
+          agentBusy={agentBusy}
           freshness={[]}
           role="seller"
           onOpenProducts={vi.fn()}
@@ -92,7 +96,7 @@ describe("workspace accessibility", () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByRole("button", { name: "Generate PDF" })).toBeDisabled();
-    expect(screen.getByLabelText("Generate quote PDF unavailable: clear quote approvals first.")).toHaveAttribute("tabindex", "0");
+    expect(screen.getByRole("button", { name: "Finalize & download" })).toBeDisabled();
+    expect(screen.getByLabelText(label)).toHaveAttribute("tabindex", "0");
   });
 });

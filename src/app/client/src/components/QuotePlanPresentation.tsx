@@ -3,6 +3,11 @@ import {
   AlertDescription,
   AlertTitle,
   Button,
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
   Select,
   SelectContent,
   SelectItem,
@@ -22,6 +27,7 @@ interface QuotePlanPresentationProps {
   currentLines: DraftLineItem[];
   currentDraftVersion?: number;
   role: ViewRole;
+  approvalThreshold?: number;
   executionIdentity?: string;
   busy?: boolean;
   onSelectScenario: (scenarioId: string) => Promise<void>;
@@ -37,6 +43,7 @@ export function QuotePlanPresentation({
   currentLines,
   currentDraftVersion,
   role,
+  approvalThreshold,
   executionIdentity,
   busy,
   onSelectScenario,
@@ -52,6 +59,30 @@ export function QuotePlanPresentation({
 
   if (plan.status === "cancelled") return null;
 
+  const scenarios = plan.scenarios ?? [];
+  const selected = selectedScenario(plan, scenarios);
+  const recommendation = selected?.recommendation
+    ? recommendationForPlan(selected.recommendation, selected, plan)
+    : null;
+  const draftChanged = currentDraftVersion != null && planDraftVersion(plan) !== currentDraftVersion;
+  if (
+    (draftChanged && (plan.status === "planning" || plan.status === "needs_input"))
+    || (plan.status === "stale" && !recommendation)
+  ) {
+    return (
+      <Alert className="quote-plan-notice">
+        <TriangleAlert aria-hidden="true" />
+        <AlertTitle>Quote changed</AlertTitle>
+        <AlertDescription>
+          <span>Update this plan to use your latest edits.</span>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void onRefresh()}>
+            <RefreshCw aria-hidden="true" /> Update plan
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   if (plan.status === "planning" || plan.status === "applying") {
     return (
       <AgentProgress
@@ -64,13 +95,18 @@ export function QuotePlanPresentation({
 
   if (plan.status === "needs_input") {
     return (
-      <div className="quote-plan-prompt" role="status" aria-label="Quote plan needs input">
-        <div>
-          <strong>One detail needed</strong>
-          <span>{clarificationPrompt(plan) || "Reply below with the missing quote detail."}</span>
-        </div>
-        <Button variant="ghost" size="sm" disabled={busy} onClick={() => void onCancel()}>Cancel plan</Button>
-      </div>
+      <Card className="quote-plan-prompt" role="status" aria-label="Quote plan needs input">
+        <CardHeader>
+          <CardTitle role="heading" aria-level={3}>One detail needed</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <p>{clarificationPrompt(plan) || "What else should Genie know before building this quote?"}</p>
+        </CardContent>
+        <CardFooter>
+          <span>Reply below to continue.</span>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => void onCancel()}>Cancel plan</Button>
+        </CardFooter>
+      </Card>
     );
   }
 
@@ -89,17 +125,12 @@ export function QuotePlanPresentation({
     );
   }
 
-  const scenarios = plan.scenarios ?? [];
-  const selected = selectedScenario(plan, scenarios);
-  const recommendation = selected?.recommendation
-    ? recommendationForPlan(selected.recommendation, selected, plan)
-    : null;
   const applied = plan.status === "completed"
     || plan.status === "ready_for_pdf"
     || plan.status === "awaiting_approval";
   const stale = !applied && (
     plan.status === "stale"
-    || (currentDraftVersion != null && planDraftVersion(plan) !== currentDraftVersion)
+    || draftChanged
   );
   const stepSummary = progressSummary(plan);
   const canCancel = plan.status === "ready";
@@ -171,9 +202,12 @@ export function QuotePlanPresentation({
       ) : (
         <RecommendationCard
           recommendation={recommendation}
+          displayTitle={selected?.title}
           currentLines={currentLines}
           currentDraftVersion={currentDraftVersion}
           role={role}
+          approvalThreshold={approvalThreshold}
+          requiresApproval={selected?.requires_approval}
           applied={applied}
           authoritativeApplied={applied}
           busy={busy}
@@ -225,7 +259,7 @@ function scenarioLabel(scenario: QuoteScenario): string {
   return scenario.title || scenario.summary || "Quote option";
 }
 
-function clarificationPrompt(plan: QuotePlan): string {
+export function clarificationPrompt(plan: QuotePlan): string {
   if (typeof plan.metadata?.clarifying_question === "string") return plan.metadata.clarifying_question;
   const clarification = plan.metadata?.clarification;
   if (typeof clarification === "string") return clarification;

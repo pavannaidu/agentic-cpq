@@ -1,5 +1,5 @@
 import { Button, Skeleton } from "@databricks/appkit-ui/react";
-import { RefreshCw } from "lucide-react";
+import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { ConversationMessage, DraftLineItem, ViewRole } from "../types";
@@ -9,6 +9,7 @@ type SuggestionStatus = "idle" | "loading" | "ready" | "error";
 interface DynamicPromptsProps {
   accountId?: string;
   draftOrderId?: string;
+  conversationThreadId?: string;
   draftVersion?: number;
   draftStatus?: string;
   lines: DraftLineItem[];
@@ -23,6 +24,7 @@ interface DynamicPromptsProps {
 export function DynamicPrompts({
   accountId,
   draftOrderId,
+  conversationThreadId,
   draftVersion,
   draftStatus,
   lines,
@@ -72,7 +74,7 @@ export function DynamicPrompts({
     const controller = new AbortController();
     setSuggestions([]);
     setStatus("loading");
-    void api.followups(draftOrderId, accountId, role, controller.signal)
+    void (conversationThreadId ? api.followups(draftOrderId, accountId, role, controller.signal, conversationThreadId) : api.followups(draftOrderId, accountId, role, controller.signal))
       .then((response) => {
         if (controller.signal.aborted || requestVersion.current !== version) return;
         setSuggestions(normalizeSuggestions(response.suggestions));
@@ -88,6 +90,7 @@ export function DynamicPrompts({
   }, [
     accountId,
     conversationContextKey,
+    conversationThreadId,
     disabled,
     draftOrderId,
     draftStatus,
@@ -131,13 +134,14 @@ export function DynamicPrompts({
       {suggestions.map((suggestion) => (
         <Button
           type="button"
-          variant="outline"
+          variant="ghost"
           size="sm"
           className="dynamic-prompt"
           onClick={() => onSelect(suggestion)}
           key={suggestion}
         >
-          {suggestion}
+          <span>{suggestion}</span>
+          <ArrowUpRight aria-hidden="true" />
         </Button>
       ))}
     </div>

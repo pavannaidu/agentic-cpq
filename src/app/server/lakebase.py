@@ -12,7 +12,9 @@ runtime through the SDK and use it as the Postgres password (token TTL ~1h).
 from __future__ import annotations
 
 import copy
+import math
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -30,7 +32,8 @@ from .agent_plans import (
     apply_plan_changes,
 )
 from .models import CPQAdminSettings, ConversationTurn, DraftLineItem, DraftOrder
-from .state import DraftConflict
+from .state import DraftConflict, _agent_result_values, _undo_lines, _undo_retry, _undo_source
+from .conversation_threads import PostgresThreads, legacy_thread_id, _role
 
 # Columns persisted for each draft line, in a stable order shared by insert/select.
 _LINE_COLUMNS = (
@@ -196,12 +199,44 @@ CREATE TABLE IF NOT EXISTS draft_line_items (
     covers_sku          TEXT
 );
 
+CREATE TABLE IF NOT EXISTS conversation_threads (
+    thread_id TEXT PRIMARY KEY,
+    draft_order_id TEXT NOT NULL REFERENCES draft_orders(draft_order_id) ON DELETE CASCADE,
+    title TEXT NOT NULL DEFAULT 'New thread',
+    created_by TEXT,
+    latest_recommendation_id TEXT,
+    legacy_recommendation JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS thread_genie_context (
+    thread_id TEXT NOT NULL REFERENCES conversation_threads(thread_id) ON DELETE CASCADE,
+    view_role TEXT NOT NULL CHECK (view_role IN ('seller', 'manager', 'vp')),
+    genie_conversation_id TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (thread_id, view_role)
+);
+
 CREATE TABLE IF NOT EXISTS conversations (
     id             BIGSERIAL PRIMARY KEY,
     draft_order_id TEXT NOT NULL REFERENCES draft_orders(draft_order_id) ON DELETE CASCADE,
     role           TEXT NOT NULL,
     content        TEXT NOT NULL,
+    thread_id      TEXT REFERENCES conversation_threads(thread_id) ON DELETE CASCADE,
+    author_email   TEXT,
+    author_role    TEXT,
+    author_name    TEXT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS agent_invocation_results (
+    draft_order_id TEXT NOT NULL REFERENCES draft_orders(draft_order_id) ON DELETE CASCADE,
+    invocation_id  TEXT NOT NULL,
+    thread_id      TEXT REFERENCES conversation_threads(thread_id) ON DELETE CASCADE,
+    event          TEXT NOT NULL,
+    payload        JSONB NOT NULL,
+    PRIMARY KEY (draft_order_id, invocation_id)
 );
 
 CREATE TABLE IF NOT EXISTS recommendations (
@@ -301,14 +336,216 @@ ALTER TABLE draft_orders ADD COLUMN IF NOT EXISTS parent_draft_order_id TEXT;
 ALTER TABLE draft_orders ADD COLUMN IF NOT EXISTS source_quote_id TEXT;
 ALTER TABLE draft_orders ADD COLUMN IF NOT EXISTS genie_conversation_id TEXT;
 ALTER TABLE draft_line_items ADD COLUMN IF NOT EXISTS approval_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS thread_id TEXT REFERENCES conversation_threads(thread_id) ON DELETE CASCADE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS author_email TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS author_role TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS author_name TEXT;
+ALTER TABLE agent_invocation_results ADD COLUMN IF NOT EXISTS thread_id TEXT REFERENCES conversation_threads(thread_id) ON DELETE CASCADE;
+
+-- Repair an interrupted/manual additive column migration without replacing data.
+DO $thread_constraints$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='conversations'::regclass
+                   AND conname='conversations_thread_id_fkey') THEN
+        ALTER TABLE conversations ADD CONSTRAINT conversations_thread_id_fkey
+            FOREIGN KEY (thread_id) REFERENCES conversation_threads(thread_id) ON DELETE CASCADE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='agent_invocation_results'::regclass
+                   AND conname='agent_invocation_results_thread_id_fkey') THEN
+        ALTER TABLE agent_invocation_results ADD CONSTRAINT agent_invocation_results_thread_id_fkey
+            FOREIGN KEY (thread_id) REFERENCES conversation_threads(thread_id) ON DELETE CASCADE;
+    END IF;
+END $thread_constraints$;
+
+
+CREATE INDEX IF NOT EXISTS conversation_threads_draft_updated
+ON conversation_threads (draft_order_id, updated_at, thread_id);
+CREATE INDEX IF NOT EXISTS conversations_thread_messages
+ON conversations (thread_id, id);
+CREATE INDEX IF NOT EXISTS agent_results_thread
+ON agent_invocation_results (thread_id, event);
+
 """
+
+from .sales_workspace import SCHEMA_SQL as _SALES_SCHEMA_SQL
+_SCHEMA_SQL += _SALES_SCHEMA_SQL
+
+
+_SCHEMA_COLUMNS = {
+    "sales_accounts": frozenset("account_id name_key payload updated_at".split()),
+    "sales_order_state": frozenset("draft_order_id payload updated_at".split()),
+    "sales_approval_requests": frozenset("request_id draft_order_id payload created_at".split()),
+    "draft_orders": frozenset(
+        "draft_order_id account_id status subtotal grand_total quote_id owner_email version "
+        "revision_number parent_draft_order_id source_quote_id genie_conversation_id created_at updated_at".split()
+    ),
+    "draft_line_items": frozenset(
+        "id draft_order_id position sku title category quantity unit_price list_price recommended_price "
+        "supplier_cost gross_margin_pct approval_required approval_reason warranty_eligible total_price "
+        "overpay_amount legacy_supplier_cost correct_supplier_cost is_addon covers_sku".split()
+    ),
+    "conversation_threads": frozenset("thread_id draft_order_id title created_by latest_recommendation_id legacy_recommendation created_at updated_at".split()),
+    "thread_genie_context": frozenset("thread_id view_role genie_conversation_id updated_at".split()),
+    "conversations": frozenset("id draft_order_id role content created_at thread_id author_email author_role author_name".split()),
+    "agent_invocation_results": frozenset("draft_order_id invocation_id thread_id event payload".split()),
+    "recommendations": frozenset("draft_order_id payload updated_at".split()),
+    "recommendation_revisions": frozenset(
+        "recommendation_id draft_order_id revision draft_version payload created_at".split()
+    ),
+    "recommendation_applications": frozenset(
+        "recommendation_id draft_order_id revision mode result applied_at".split()
+    ),
+    "quotes": frozenset("quote_id draft_order_id account_id payload created_at".split()),
+    "admin_settings": frozenset("settings_key payload updated_by updated_at".split()),
+    "agent_plans": frozenset(
+        "plan_id draft_order_id account_id base_draft_version revision status created_by payload created_at updated_at".split()
+    ),
+    "agent_actions": frozenset(
+        "action_id plan_id draft_order_id account_id action_type actor_email plan_revision draft_version "
+        "idempotency_key confirmation_token_id payload created_at".split()
+    ),
+}
+
+_SCHEMA_PRIMARY_KEYS = {
+    "sales_accounts": ("account_id",),
+    "sales_order_state": ("draft_order_id",),
+    "sales_approval_requests": ("request_id",),
+    "draft_orders": ("draft_order_id",),
+    "draft_line_items": ("id",),
+    "conversation_threads": ("thread_id",),
+    "thread_genie_context": ("thread_id", "view_role"),
+    "conversations": ("id",),
+    "agent_invocation_results": ("draft_order_id", "invocation_id"),
+    "recommendations": ("draft_order_id",),
+    "recommendation_revisions": ("recommendation_id",),
+    "recommendation_applications": ("recommendation_id",),
+    "quotes": ("quote_id",),
+    "admin_settings": ("settings_key",),
+    "agent_plans": ("plan_id",),
+    "agent_actions": ("action_id",),
+}
+
+_SCHEMA_FOREIGN_KEYS = (
+    ("sales_order_state", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("sales_approval_requests", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("draft_line_items", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("conversation_threads", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("thread_genie_context", ("thread_id",), "conversation_threads", ("thread_id",)),
+    ("conversations", ("thread_id",), "conversation_threads", ("thread_id",)),
+    ("agent_invocation_results", ("thread_id",), "conversation_threads", ("thread_id",)),
+    ("conversations", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("agent_invocation_results", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("recommendations", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("recommendation_revisions", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("recommendation_applications", ("recommendation_id",), "recommendation_revisions", ("recommendation_id",)),
+    ("recommendation_applications", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("agent_plans", ("draft_order_id",), "draft_orders", ("draft_order_id",)),
+    ("agent_actions", ("plan_id",), "agent_plans", ("plan_id",)),
+)
+
+# Table, key columns, uniqueness, and whether the index must have a predicate.
+_SCHEMA_INDEXES = {
+    "conversation_threads_draft_updated": ("conversation_threads", ("draft_order_id", "updated_at", "thread_id"), False, False),
+    "conversations_thread_messages": ("conversations", ("thread_id", "id"), False, False),
+    "agent_results_thread": ("agent_invocation_results", ("thread_id", "event"), False, False),
+    "agent_plans_one_active_per_draft": ("agent_plans", ("draft_order_id",), True, True),
+    "agent_actions_plan_idempotency": ("agent_actions", ("plan_id", "idempotency_key"), True, True),
+    "agent_actions_confirmation_once": ("agent_actions", ("confirmation_token_id",), True, True),
+    "agent_actions_plan_created": ("agent_actions", ("plan_id", "created_at", "action_id"), False, False),
+}
+
+
+def _missing_schema_objects(cur) -> list[str]:
+    """Inspect shared CPQ schema without requiring its table owner's privileges.
+
+    PostgreSQL catalog reads work for a role with ordinary table DML access.
+    In particular, neither CREATE INDEX IF NOT EXISTS nor an already-applied
+    ALTER TABLE is used as a schema-existence check: both require ownership.
+    """
+    cur.execute(
+        "SELECT c.relname AS table_name, a.attname AS column_name "
+        "FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+        "WHERE n.nspname = %s AND c.relkind IN ('r', 'p') "
+        "AND a.attnum > 0 AND NOT a.attisdropped",
+        (_APP_SCHEMA,),
+    )
+    columns = {(row["table_name"], row["column_name"]) for row in cur.fetchall()}
+    missing = [
+        f"{table}.{column}"
+        for table, required in _SCHEMA_COLUMNS.items()
+        for column in sorted(required)
+        if (table, column) not in columns
+    ]
+
+    cur.execute(
+        "SELECT t.relname AS table_name, con.contype::text AS kind, con.convalidated AS validated, "
+        "ARRAY(SELECT a.attname::text FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, position) "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum "
+        "ORDER BY k.position) AS columns, "
+        "rn.nspname AS referenced_schema, rt.relname AS referenced_table, "
+        "ARRAY(SELECT a.attname::text FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, position) "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum "
+        "ORDER BY k.position) AS referenced_columns, con.confdeltype::text AS delete_action "
+        "FROM pg_catalog.pg_constraint con "
+        "JOIN pg_catalog.pg_class t ON t.oid = con.conrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+        "LEFT JOIN pg_catalog.pg_class rt ON rt.oid = con.confrelid "
+        "LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.relnamespace "
+        "WHERE n.nspname = %s AND con.contype IN ('p', 'u', 'f')",
+        (_APP_SCHEMA,),
+    )
+    constraints = [row for row in cur.fetchall() if row["validated"]]
+    keys = {(row["table_name"], row["kind"], tuple(row["columns"])) for row in constraints}
+    for table, key in _SCHEMA_PRIMARY_KEYS.items():
+        if (table, "p", key) not in keys:
+            missing.append(f"{table} primary key")
+    if ("recommendation_revisions", "u", ("draft_order_id", "revision")) not in keys:
+        missing.append("recommendation_revisions revision uniqueness")
+    foreign_keys = {
+        (row["table_name"], tuple(row["columns"]), row["referenced_schema"],
+         row["referenced_table"], tuple(row["referenced_columns"]), row["delete_action"])
+        for row in constraints if row["kind"] == "f"
+    }
+    for table, key, referenced, referenced_key in _SCHEMA_FOREIGN_KEYS:
+        if (table, key, _APP_SCHEMA, referenced, referenced_key, "c") not in foreign_keys:
+            missing.append(f"{table} foreign key to {referenced}")
+
+    cur.execute(
+        "SELECT ix.relname AS index_name, t.relname AS table_name, i.indisunique AS is_unique, "
+        "i.indisvalid AS valid, i.indisready AS ready, i.indpred IS NOT NULL AS is_partial, "
+        "ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+        "WHERE k.position <= i.indnkeyatts ORDER BY k.position) AS columns "
+        "FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid "
+        "JOIN pg_catalog.pg_class t ON t.oid = i.indrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = %s",
+        (_APP_SCHEMA,),
+    )
+    indexes = {
+        row["index_name"]: (row["table_name"], tuple(row["columns"]), row["is_unique"], row["is_partial"])
+        for row in cur.fetchall() if row["valid"] and row["ready"]
+    }
+    missing.extend(f"index {name}" for name, definition in _SCHEMA_INDEXES.items() if indexes.get(name) != definition)
+    return missing
 
 
 def init_schema() -> None:
     with _connect() as conn, conn.cursor() as cur:
+        if not _missing_schema_objects(cur):
+            return
         # Create + own a dedicated schema (search_path already points here).
+        # Missing migrations deliberately use the owner DDL and propagate its
+        # errors. An ordinary DML role must never mask an incomplete migration.
         cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_APP_SCHEMA}")
         cur.execute(_SCHEMA_SQL)
+        missing = _missing_schema_objects(cur)
+        if missing:
+            raise RuntimeError(
+                "CPQ Lakebase schema is incomplete; apply its required migrations as the schema owner: "
+                + ", ".join(missing)
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -369,7 +606,10 @@ def get_accounts() -> list[dict[str, Any]]:
             r.pop("id", None)
             r["installed_base"] = r.get("installed_base") or []
         return rows
-    return _cached("accounts", _load)
+    from .sales_workspace import merge_accounts
+    # Internal account snapshots include archived records for historical quotes
+    # and restore operations. Public directory reads apply the active filter.
+    return merge_accounts(_cached("accounts", _load), include_archived=True)
 
 
 def get_account(account_id: str) -> dict[str, Any] | None:
@@ -464,28 +704,118 @@ def overpay_runrate() -> dict[str, Any]:
     return _cached("overpay_runrate", _load)
 
 
-def search_products(query: str | None, category: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-    ref = f'"{_ref_schema()}"'
-    clauses: list[str] = []
-    params: list[Any] = []
-    if query:
-        like = f"%{query}%"
-        clauses.append("(sku ILIKE %s OR title ILIKE %s OR category ILIKE %s)")
-        params.extend([like, like, like])
+def search_products(
+    query: str | None,
+    category: str | None = None,
+    limit: int = 50,
+    *,
+    account_id: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_price_inclusive: bool = True,
+    max_price_inclusive: bool = True,
+    term_groups: tuple[tuple[str, ...], ...] | None = None,
+    identity_terms: tuple[str, ...] = (),
+    identity_category: str | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve bounded candidates and current account-price facts in PostgreSQL.
+
+    Product text is filtered before LIMIT across name, SKU, category, and
+    description. Direct product nouns can additionally require a whole-word
+    name/SKU identity before LIMIT. All values are parameters; wildcard input is literal.
+    The public catalog helper applies the same price policy to the returned
+    pricing facts and projects out internal join columns.
+    """
+    from psycopg import sql as postgres_sql
+
+    result_limit = max(0, min(int(limit), 96))
+    if not result_limit:
+        return []
+    for value in (min_price, max_price):
+        if value is not None and (not math.isfinite(float(value)) or float(value) < 0):
+            raise ValueError("Catalog price bounds must be finite and non-negative.")
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValueError("Minimum catalog price exceeds maximum price.")
+    clean_query = str(query or "").strip()[:240]
+    groups = term_groups if term_groups is not None else tuple((term,) for term in clean_query.split()[:8])
+    if len(groups) > 8 or any(not group or len(group) > 4 for group in groups):
+        raise ValueError("Catalog search supports at most eight bounded term groups.")
+    if len(identity_terms) > 4 or any(not isinstance(term, str) or not term.strip() or len(term) > 80 for term in identity_terms):
+        raise ValueError("Catalog search supports at most four bounded product identity terms.")
+
+    def literal(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    # Identifiers are escaped separately; schema names are discovered from the
+    # database and never accepted from a search request.
+    ref = postgres_sql.Identifier(_ref_schema()).as_string()
+    price = (
+        "CASE WHEN chosen.sku IS NOT NULL THEN COALESCE(chosen.recommended_price, p.unit_price) "
+        "ELSE COALESCE(base.recommended_price, p.unit_price) END"
+    )
+    clauses: list[str] = ["a.account_id IS NOT NULL"] if account_id else []
+    params: list[Any] = [account_id]
+    account_join = f"LEFT JOIN {ref}.accounts a ON a.account_id = %s "
+    from .sales_workspace import _store_provider, repository
+    overlays = repository().accounts() if _store_provider is not None else []
+    overlay = next((row for row in overlays if row["account_id"] == account_id), None)
+    if overlay and "segment" in overlay:
+        account_join = "LEFT JOIN (SELECT %s::text AS account_id, %s::text AS segment) a ON TRUE "
+        params = [account_id, overlay.get("segment", "mid-market")]
+    for group in groups:
+        if any(not isinstance(term, str) or not term.strip() or len(term) > 80 for term in group):
+            raise ValueError("Catalog search terms must be non-empty strings of at most 80 characters.")
+        patterns = [f"%{literal(term.strip())}%" for term in group]
+        clauses.append(
+            "(p.sku ILIKE ANY(%s::text[]) OR p.title ILIKE ANY(%s::text[]) "
+            "OR p.category ILIKE ANY(%s::text[]) OR COALESCE(p.description, '') ILIKE ANY(%s::text[]))"
+        )
+        params.extend([patterns] * 4)
+    if identity_terms:
+        patterns = [rf"\m{re.escape(term.strip())}\M" for term in identity_terms]
+        clauses.append("(p.sku ~* ANY(%s::text[]) OR p.title ~* ANY(%s::text[]))")
+        params.extend([patterns, patterns])
+        if identity_category:
+            clauses.append("LOWER(p.category) = LOWER(%s)")
+            params.append(identity_category)
     if category:
-        clauses.append("category = %s")
+        clauses.append("LOWER(p.category) = LOWER(%s)")
         params.append(category)
+    if min_price is not None:
+        clauses.append(f"({price}) {'>=' if min_price_inclusive else '>'} %s")
+        params.append(float(min_price))
+    if max_price is not None:
+        clauses.append(f"({price}) {'<=' if max_price_inclusive else '<'} %s")
+        params.append(float(max_price))
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    params.append(limit)
-    sql = (
-        "SELECT sku, title, category, unit_price, bundle_tags, financing_eligible "
-        f"FROM {ref}.products {where} ORDER BY category, title LIMIT %s"
+    rank = (
+        "CASE WHEN LOWER(p.sku) = LOWER(%s) THEN 0 WHEN p.sku ILIKE %s THEN 1 "
+        "WHEN p.title ILIKE %s THEN 2 ELSE 3 END"
+    )
+    params.extend([clean_query, literal(clean_query) + "%", "%" + literal(clean_query) + "%", result_limit])
+    price_order = f"({price}), " if min_price is not None or max_price is not None else ""
+    statement = (
+        "SELECT p.sku, p.title, p.category, p.description, p.unit_price, p.bundle_tags, "
+        "p.financing_eligible, p.default_quantity, COALESCE(a.segment, 'mid-market') AS _account_segment, "
+        "chosen.sku AS _selected_pricing_sku, chosen.recommended_price AS _selected_recommended_price, "
+        "base.sku AS _default_pricing_sku, base.recommended_price AS _default_recommended_price, "
+        "care.eligible AS warranty_eligible, care.warranty_sku, "
+        "COALESCE(NULLIF(BTRIM(care_product.title), ''), care.warranty_title) AS warranty_title, care.care_plan_pct "
+        f"FROM {ref}.products p {account_join}"
+        f"LEFT JOIN {ref}.supplier_segment_pricing chosen ON chosen.sku = p.sku "
+        "AND chosen.segment = COALESCE(a.segment, 'mid-market') "
+        f"LEFT JOIN {ref}.supplier_segment_pricing base ON base.sku = p.sku AND base.segment = 'mid-market' "
+        f"LEFT JOIN {ref}.warranty_eligibility care ON care.sku = p.sku "
+        f"LEFT JOIN {ref}.products care_product ON care_product.sku = care.warranty_sku "
+        f"{where} ORDER BY {rank}, {price_order}p.category, p.title, p.sku LIMIT %s"
     )
     with _connect() as conn, conn.cursor() as cur:
-        cur.execute(sql, params)
+        cur.execute(statement, params)
         rows = cur.fetchall()
     for row in rows:
-        row["unit_price"] = float(row["unit_price"]) if row["unit_price"] is not None else None
+        for key in ("unit_price", "_selected_recommended_price", "_default_recommended_price", "care_plan_pct"):
+            if row.get(key) is not None:
+                row[key] = float(row[key])
         row["bundle_tags"] = row.get("bundle_tags") or []
     return rows
 
@@ -634,66 +964,69 @@ class LakebaseDraftOrderStore:
             lines = cur.fetchall()
         return self._to_order(header, lines)
 
+    @staticmethod
+    def _threads() -> PostgresThreads:
+        return PostgresThreads(_connect)
+
+    def resolve_conversation_thread(self, draft_order_id: str, thread_id: str | None = None, **_author) -> str:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            return self._threads().resolve(cur, draft_order_id, thread_id)
+
+    def list_conversation_threads(self, draft_order_id: str, limit: int = 50, before_thread_id: str | None = None) -> list[dict[str, Any]]:
+        return self._threads().list(draft_order_id, limit, before_thread_id)
+
+    def create_conversation_thread(self, draft_order_id: str, actor_email: str, *, actor_name: str | None = None) -> dict[str, Any]:
+        return self._threads().create(draft_order_id, actor_email)
+
+    def get_conversation_thread(self, draft_order_id: str, thread_id: str) -> dict[str, Any]:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            return self._threads().metadata(cur, draft_order_id, thread_id)
+
+    def get_thread_messages(self, draft_order_id: str, thread_id: str, limit: int = 50, before_id: int | None = None) -> dict[str, Any]:
+        return self._threads().page(draft_order_id, thread_id, limit, before_id)
+
+    def get_thread_recommendation(self, draft_order_id: str, thread_id: str) -> dict[str, Any]:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            self._threads().resolve(cur, draft_order_id, thread_id)
+            cur.execute("SELECT r.payload,t.legacy_recommendation FROM conversation_threads t "
+                        "LEFT JOIN recommendation_revisions r ON r.recommendation_id=t.latest_recommendation_id AND r.draft_order_id=t.draft_order_id "
+                        "WHERE t.draft_order_id=%s AND t.thread_id=%s",(draft_order_id,thread_id))
+            row=cur.fetchone()
+            return copy.deepcopy(row.get("payload") or row.get("legacy_recommendation") or {})
+
     def get_agent_snapshot(
-        self,
-        draft_order_id: str,
-        expected_revision: int | None = None,
+        self, draft_order_id: str, expected_revision: int | None = None,
+        *, thread_id: str | None = None, view_role: str = "seller",
     ) -> tuple[DraftOrder, str | None]:
-        """Capture lines, version, and the server-owned Genie ID in one transaction."""
-
-        with _connect() as conn:
-            with conn.transaction(), conn.cursor() as cur:
-                cur.execute(
-                    "SELECT draft_order_id, account_id, status, subtotal, grand_total, quote_id, "
-                    "owner_email, version, revision_number, parent_draft_order_id, source_quote_id, "
-                    "genie_conversation_id "
-                    "FROM draft_orders WHERE draft_order_id = %s FOR SHARE",
-                    (draft_order_id,),
-                )
-                header = cur.fetchone()
-                if header is None:
-                    raise KeyError(draft_order_id)
-                current_version = int(header.get("version") or 0)
-                if expected_revision is not None and current_version != expected_revision:
-                    raise DraftConflict(
-                        f"Draft version {expected_revision} is stale; current version is {current_version}."
-                    )
-                cur.execute(
-                    f"SELECT {', '.join(_LINE_COLUMNS)} FROM draft_line_items "
-                    "WHERE draft_order_id = %s ORDER BY position",
-                    (draft_order_id,),
-                )
-                lines = cur.fetchall()
-        conversation_id = str(header.get("genie_conversation_id") or "").strip() or None
-        return self._to_order(header, lines), conversation_id
-
-    def get_genie_conversation_id(self, draft_order_id: str) -> str | None:
-        with _connect() as conn, conn.cursor() as cur:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
-                "SELECT genie_conversation_id FROM draft_orders WHERE draft_order_id = %s",
-                (draft_order_id,),
-            )
-            row = cur.fetchone()
-        if row is None:
-            raise KeyError(draft_order_id)
-        return str(row.get("genie_conversation_id") or "").strip() or None
+                "SELECT draft_order_id, account_id, status, subtotal, grand_total, quote_id, "
+                "owner_email, version, revision_number, parent_draft_order_id, source_quote_id, "
+                "genie_conversation_id FROM draft_orders WHERE draft_order_id = %s FOR SHARE",(draft_order_id,))
+            header=cur.fetchone()
+            if header is None:
+                raise KeyError(draft_order_id)
+            current_version=int(header.get("version") or 0)
+            if expected_revision is not None and current_version != expected_revision:
+                raise DraftConflict(f"Draft version {expected_revision} is stale; current version is {current_version}.")
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            cur.execute(f"SELECT {', '.join(_LINE_COLUMNS)} FROM draft_line_items WHERE draft_order_id = %s ORDER BY position",(draft_order_id,))
+            lines=cur.fetchall()
+            genie=self._threads().genie_id(cur,draft_order_id,tid,view_role)
+        return self._to_order(header,lines),genie
 
-    def set_genie_conversation_id(
-        self,
-        draft_order_id: str,
-        conversation_id: str,
-    ) -> str:
-        trusted_id = conversation_id.strip()
+    def get_genie_conversation_id(self, draft_order_id: str, *, thread_id: str | None = None, view_role: str = "seller") -> str | None:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            return self._threads().genie_id(cur,draft_order_id,tid,view_role)
+
+    def set_genie_conversation_id(self, draft_order_id: str, conversation_id: str, *, thread_id: str | None = None, view_role: str = "seller") -> str:
+        trusted_id=conversation_id.strip()
         if not trusted_id:
             raise ValueError("Genie conversation ID cannot be empty.")
-        with _connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                "UPDATE draft_orders SET genie_conversation_id = %s, updated_at = now() "
-                "WHERE draft_order_id = %s",
-                (trusted_id, draft_order_id),
-            )
-            if cur.rowcount == 0:
-                raise KeyError(draft_order_id)
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            self._threads().set_genie(cur,draft_order_id,tid,view_role,trusted_id)
         return trusted_id
 
     def claim_owner(self, draft_order_id: str, owner_email: str) -> DraftOrder:
@@ -775,47 +1108,140 @@ class LakebaseDraftOrderStore:
                 )
         return self.get(draft_order_id)
 
-    def get_conversation(self, draft_order_id: str) -> list[ConversationTurn]:
-        with _connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM draft_orders WHERE draft_order_id = %s", (draft_order_id,))
-            if cur.fetchone() is None:
-                raise KeyError(draft_order_id)
-            cur.execute(
-                "SELECT role, content FROM conversations WHERE draft_order_id = %s ORDER BY id",
-                (draft_order_id,),
-            )
-            rows = cur.fetchall()
-        return [ConversationTurn(role=r["role"], content=r["content"]) for r in rows]
+    def get_conversation(self, draft_order_id: str, *, thread_id: str | None = None, limit: int | None = None) -> list[ConversationTurn]:
+        if limit is not None and (isinstance(limit,bool) or not isinstance(limit,int) or limit<1):
+            raise ValueError("Conversation context limit must be positive.")
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            if limit is None:
+                cur.execute("SELECT role, content FROM conversations WHERE draft_order_id = %s AND thread_id = %s ORDER BY id",(draft_order_id,tid))
+                rows=cur.fetchall()
+            else:
+                cur.execute("SELECT role, content FROM conversations WHERE draft_order_id = %s AND thread_id = %s ORDER BY id DESC LIMIT %s",(draft_order_id,tid,limit))
+                rows=list(reversed(cur.fetchall()))
+        return [ConversationTurn(role=r["role"],content=r["content"]) for r in rows]
 
-    def append_conversation_turns(
-        self, draft_order_id: str, turns: list[ConversationTurn]
-    ) -> list[ConversationTurn]:
-        with _connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM draft_orders WHERE draft_order_id = %s", (draft_order_id,))
-            if cur.fetchone() is None:
-                raise KeyError(draft_order_id)
-            for turn in turns:
-                if turn.content.strip():
+    def append_conversation_turns(self,draft_order_id:str,turns:list[ConversationTurn],*,thread_id:str|None=None,
+                                  author_email:str|None=None,author_role:str|None=None,author_name:str|None=None)->list[ConversationTurn]:
+        with _connect() as conn,conn.transaction(),conn.cursor() as cur:
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            self._threads().append(cur,draft_order_id,tid,turns,author_email=author_email,author_role=author_role,author_name=author_name)
+        return self.get_conversation(draft_order_id,thread_id=tid)
+
+    def get_agent_result(self,draft_order_id:str,invocation_id:str,*,thread_id:str|None=None)->dict[str,Any]|None:
+        with _connect() as conn,conn.transaction(),conn.cursor() as cur:
+            tid=self._threads().resolve(cur,draft_order_id,thread_id)
+            cur.execute("SELECT event, payload, thread_id FROM agent_invocation_results WHERE draft_order_id = %s AND invocation_id = %s",(draft_order_id,invocation_id))
+            row=cur.fetchone()
+            if row and (row.get("thread_id") or legacy_thread_id(draft_order_id))!=tid:
+                raise DraftConflict("Invocation result belongs to another conversation thread.")
+        return copy.deepcopy({"event":row["event"],"payload":row["payload"]}) if row else None
+
+    def commit_agent_result(
+        self,
+        draft_order_id: str,
+        invocation_id: str,
+        event: str,
+        payload: dict[str, Any],
+        turns: list[ConversationTurn],
+        *,
+        draft_version: int | None = None,
+        genie_conversation_id: str | None = None,
+        thread_id: str | None = None,
+        author_email: str | None = None, author_role: str | None = None, author_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Commit a result, recommendation, and turns in the same transaction."""
+        invocation_id, canonical, copied_turns, genie_id = _agent_result_values(
+            invocation_id, event, payload, turns, genie_conversation_id
+        )
+        try:
+            with _connect() as conn:
+                with conn.transaction(), conn.cursor() as cur:
+                    # Serialize every result writer for this draft, including
+                    # distinct invocations assigning recommendation revisions.
                     cur.execute(
-                        "INSERT INTO conversations (draft_order_id, role, content) VALUES (%s, %s, %s)",
-                        (draft_order_id, turn.role, turn.content),
+                        "SELECT version FROM draft_orders WHERE draft_order_id = %s FOR UPDATE",
+                        (draft_order_id,),
                     )
-            # Trim to the most recent N turns to mirror the in-memory store.
-            cur.execute(
-                "DELETE FROM conversations WHERE draft_order_id = %s AND id NOT IN "
-                "(SELECT id FROM conversations WHERE draft_order_id = %s ORDER BY id DESC LIMIT %s)",
-                (draft_order_id, draft_order_id, _MAX_CONVERSATION_TURNS),
-            )
-        return self.get_conversation(draft_order_id)
+                    order = cur.fetchone()
+                    if order is None:
+                        raise KeyError(draft_order_id)
+                    tid = self._threads().resolve(cur, draft_order_id, thread_id)
+                    cur.execute(
+                        "SELECT event, payload, thread_id FROM agent_invocation_results "
+                        "WHERE draft_order_id = %s AND invocation_id = %s",
+                        (draft_order_id, invocation_id),
+                    )
+                    previous_result = cur.fetchone()
+                    if previous_result is not None:
+                        if (previous_result.get("thread_id") or legacy_thread_id(draft_order_id)) != tid:
+                            raise DraftConflict("Invocation result belongs to another conversation thread.")
+                        return copy.deepcopy({
+                            "event": previous_result["event"],
+                            "payload": previous_result["payload"],
+                        })
+
+                    if event == "recommendation":
+                        captured_version = (
+                            int(order.get("version") or 0)
+                            if draft_version is None else draft_version
+                        )
+                        if captured_version < 0:
+                            raise ValueError("Draft version cannot be negative.")
+                        cur.execute(
+                            "SELECT COALESCE(max(revision), 0) AS revision "
+                            "FROM recommendation_revisions WHERE draft_order_id = %s",
+                            (draft_order_id,),
+                        )
+                        previous = cur.fetchone()
+                        recommendation_id = str(canonical.get("recommendation_id") or "").strip()
+                        if not recommendation_id:
+                            recommendation_id = f"rec-{uuid.uuid4().hex}"
+                        canonical.update({
+                            "recommendation_id": recommendation_id,
+                            "revision": int(previous.get("revision") or 0) + 1,
+                            "draft_version": captured_version,
+                        })
+                        cur.execute(
+                            "INSERT INTO recommendation_revisions "
+                            "(recommendation_id, draft_order_id, revision, draft_version, payload) "
+                            "VALUES (%s, %s, %s, %s, %s)",
+                            (recommendation_id, draft_order_id, canonical["revision"],
+                             canonical["draft_version"], Jsonb(canonical)),
+                        )
+                        cur.execute(
+                            "INSERT INTO recommendations (draft_order_id, payload, updated_at) "
+                            "VALUES (%s, %s, now()) ON CONFLICT (draft_order_id) "
+                            "DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()",
+                            (draft_order_id, Jsonb(canonical)),
+                        )
+
+                    self._threads().append(cur, draft_order_id, tid, copied_turns, author_email=author_email,
+                                           author_role=author_role, author_name=author_name)
+                    if event == "recommendation":
+                        cur.execute("UPDATE conversation_threads SET latest_recommendation_id=%s,legacy_recommendation=NULL WHERE draft_order_id=%s AND thread_id=%s",
+                                    (canonical["recommendation_id"],draft_order_id,tid))
+                    if genie_id is not None:
+                        self._threads().set_genie(cur,draft_order_id,tid,author_role or "seller",genie_id)
+                    cur.execute(
+                        "INSERT INTO agent_invocation_results (draft_order_id, invocation_id, event, payload, thread_id) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (draft_order_id, invocation_id, event, Jsonb(canonical), tid),
+                    )
+        except psycopg.errors.UniqueViolation as exc:
+            raise DraftConflict("Recommendation ID or revision is already in use.") from exc
+        return copy.deepcopy({"event": event, "payload": canonical})
 
     def set_latest_recommendation(
         self,
         draft_order_id: str,
         recommendation: dict[str, Any],
         draft_version: int | None = None,
+        *, thread_id: str | None = None,
     ) -> dict[str, Any]:
         with _connect() as conn:
             with conn.transaction(), conn.cursor() as cur:
+                tid = self._threads().resolve(cur, draft_order_id, thread_id)
                 cur.execute(
                     "SELECT version FROM draft_orders WHERE draft_order_id = %s FOR UPDATE",
                     (draft_order_id,),
@@ -868,6 +1294,8 @@ class LakebaseDraftOrderStore:
                     "DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()",
                     (draft_order_id, Jsonb(payload)),
                 )
+                cur.execute("UPDATE conversation_threads SET latest_recommendation_id=%s,legacy_recommendation=NULL WHERE draft_order_id=%s AND thread_id=%s",
+                            (payload["recommendation_id"],draft_order_id,tid))
         return payload
 
     def get_recommendation(
@@ -1360,6 +1788,15 @@ class LakebaseDraftOrderStore:
         try:
             with _connect() as conn:
                 with conn.transaction(), conn.cursor() as cur:
+                    # Match draft-first locking in plan creation and Undo.
+                    cur.execute(
+                        "SELECT d.draft_order_id FROM draft_orders d "
+                        "JOIN agent_plans p ON p.draft_order_id = d.draft_order_id "
+                        "WHERE p.plan_id = %s FOR UPDATE OF d",
+                        (plan_id,),
+                    )
+                    if cur.fetchone() is None:
+                        raise KeyError(plan_id)
                     cur.execute(
                         "SELECT plan_id, draft_order_id, account_id, base_draft_version, revision, "
                         "status, created_by, payload, created_at, updated_at "
@@ -1509,6 +1946,12 @@ class LakebaseDraftOrderStore:
                         raise DraftConflict(str(exc)) from exc
 
                     cur.execute(
+                        f"SELECT {', '.join(_LINE_COLUMNS)} FROM draft_line_items "
+                        "WHERE draft_order_id = %s ORDER BY position",
+                        (current.draft_order_id,),
+                    )
+                    before_order = self._to_order(header, cur.fetchall())
+                    cur.execute(
                         "DELETE FROM draft_line_items WHERE draft_order_id = %s",
                         (current.draft_order_id,),
                     )
@@ -1547,6 +1990,7 @@ class LakebaseDraftOrderStore:
                         source_quote_id=header.get("source_quote_id"),
                     )
                     payload = copy.deepcopy(action_payload or {})
+                    payload["before_order"] = before_order.model_dump(mode="json")
                     payload["result_order"] = result_order.model_dump(mode="json")
                     action = AgentActionRecord(
                         plan_id=current.plan_id,
@@ -1603,6 +2047,165 @@ class LakebaseDraftOrderStore:
             updated_plan.model_copy(deep=True),
             action.model_copy(deep=True),
         )
+
+    def get_undo_checkpoint(
+        self, draft_order_id: str, actor_email: str
+    ) -> dict[str, Any] | None:
+        with _connect() as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    "SELECT draft_order_id, account_id, status, subtotal, grand_total, quote_id, "
+                    "owner_email, version, revision_number, parent_draft_order_id, source_quote_id "
+                    "FROM draft_orders WHERE draft_order_id = %s FOR SHARE",
+                    (draft_order_id,),
+                )
+                header = cur.fetchone()
+                if header is None:
+                    raise KeyError(draft_order_id)
+                order = self._to_order(header, [])
+                cur.execute(
+                    "SELECT action_id, plan_id, draft_order_id, account_id, action_type, "
+                    "actor_email, plan_revision, draft_version, idempotency_key, "
+                    "confirmation_token_id, payload, created_at FROM agent_actions "
+                    "WHERE draft_order_id = %s AND action_type IN ('scenario_applied', 'scenario_undone') "
+                    "ORDER BY created_at, action_id",
+                    (draft_order_id,),
+                )
+                checkpoint = _undo_source(
+                    order, [_action_from_row(row) for row in cur.fetchall()],
+                    actor_email.strip().casefold(),
+                )
+        if checkpoint is None:
+            return None
+        source, before = checkpoint
+        return {
+            "source_action_id": source.action_id,
+            "before_order": before.model_dump(mode="json"),
+            "result_draft_version": order.version,
+        }
+
+    def undo_last_agent_edit(
+        self,
+        draft_order_id: str,
+        *,
+        expected_version: int,
+        actor_email: str,
+        idempotency_key: str,
+        line_items: list[DraftLineItem] | None = None,
+    ) -> dict[str, Any]:
+        """Restore only the latest assistant snapshot under the draft/plan locks."""
+        actor = actor_email.strip().casefold()
+        key = idempotency_key.strip()
+        if not actor or not key:
+            raise ValueError("Undo actor and idempotency key are required.")
+        try:
+            with _connect() as conn:
+                with conn.transaction(), conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT draft_order_id, account_id, status, subtotal, grand_total, quote_id, "
+                        "owner_email, version, revision_number, parent_draft_order_id, source_quote_id "
+                        "FROM draft_orders WHERE draft_order_id = %s FOR UPDATE",
+                        (draft_order_id,),
+                    )
+                    header = cur.fetchone()
+                    if header is None:
+                        raise KeyError(draft_order_id)
+                    cur.execute(
+                        "SELECT plan_id, draft_order_id, account_id, base_draft_version, revision, "
+                        "status, created_by, payload, created_at, updated_at "
+                        "FROM agent_plans WHERE draft_order_id = %s ORDER BY plan_id FOR UPDATE",
+                        (draft_order_id,),
+                    )
+                    plans = [_plan_from_row(row) for row in cur.fetchall()]
+                    cur.execute(
+                        "SELECT action_id, plan_id, draft_order_id, account_id, action_type, "
+                        "actor_email, plan_revision, draft_version, idempotency_key, "
+                        "confirmation_token_id, payload, created_at FROM agent_actions "
+                        "WHERE draft_order_id = %s ORDER BY created_at, action_id",
+                        (draft_order_id,),
+                    )
+                    actions = [_action_from_row(row) for row in cur.fetchall()]
+                    previous = next((action for action in actions if action.idempotency_key == key), None)
+                    if previous is not None:
+                        return _undo_retry(previous, actor=actor, expected_version=expected_version)
+                    order = self._to_order(header, [])
+                    if order.status == "quote-created":
+                        raise DraftConflict(
+                            "Generated quotes are immutable. Create a revision before making changes."
+                        )
+                    if order.version != expected_version:
+                        raise DraftConflict(
+                            f"Draft version {expected_version} is stale; current version is {order.version}."
+                        )
+                    checkpoint = _undo_source(order, actions, actor)
+                    if checkpoint is None:
+                        raise DraftConflict("No current assistant edit is available to undo.")
+                    source, before = checkpoint
+                    restored = order.model_copy(deep=True)
+                    restored.line_items = _undo_lines(before, line_items)
+                    self._recalculate(restored)
+                    restored.version += 1
+                    updated_plans = {
+                        plan.plan_id: apply_plan_changes(
+                            plan, expected_revision=plan.revision, status=PlanStatus.STALE,
+                            action_proposal=None,
+                            error_message="The assistant edit was undone; build a new plan for this draft.",
+                        )
+                        for plan in plans if plan.status in ACTIVE_PLAN_STATUSES
+                    }
+                    source_plan = next(plan for plan in plans if plan.plan_id == source.plan_id)
+                    source_plan = updated_plans.get(source.plan_id, source_plan)
+                    cur.execute(
+                        f"SELECT {', '.join(_LINE_COLUMNS)} FROM draft_line_items "
+                        "WHERE draft_order_id = %s ORDER BY position",
+                        (draft_order_id,),
+                    )
+                    current_order = self._to_order(header, cur.fetchall())
+                    action = AgentActionRecord(
+                        plan_id=source.plan_id,
+                        draft_order_id=draft_order_id,
+                        account_id=order.account_id,
+                        action_type="scenario_undone",
+                        actor_email=actor,
+                        plan_revision=source_plan.revision,
+                        draft_version=expected_version,
+                        idempotency_key=key,
+                        payload={
+                            "source_action_id": source.action_id,
+                            "before_order": current_order.model_dump(mode="json"),
+                            "result_order": restored.model_dump(mode="json"),
+                        },
+                    )
+                    cur.execute("DELETE FROM draft_line_items WHERE draft_order_id = %s", (draft_order_id,))
+                    self._write_lines(cur, draft_order_id, restored.line_items)
+                    cur.execute(
+                        "UPDATE draft_orders SET subtotal = %s, grand_total = %s, "
+                        "version = version + 1, updated_at = now() "
+                        "WHERE draft_order_id = %s AND version = %s AND status <> 'quote-created'",
+                        (restored.subtotal, restored.grand_total, draft_order_id, expected_version),
+                    )
+                    if cur.rowcount != 1:
+                        raise DraftConflict("Draft changed while the assistant edit was being undone.")
+                    for plan_id, updated in updated_plans.items():
+                        cur.execute(
+                            "UPDATE agent_plans SET revision = %s, status = %s, payload = %s, "
+                            "updated_at = %s WHERE plan_id = %s AND revision = %s",
+                            (
+                                updated.revision, updated.status.value,
+                                Jsonb(updated.model_dump(mode="json")), updated.updated_at,
+                                plan_id, updated.revision - 1,
+                            ),
+                        )
+                        if cur.rowcount != 1:
+                            raise DraftConflict("Plan changed while the assistant edit was being undone.")
+                    self._insert_plan_action(cur, action)
+        except psycopg.errors.UniqueViolation as exc:
+            raise DraftConflict("Undo action idempotency key is already in use.") from exc
+        return {
+            "order": restored.model_copy(deep=True),
+            "already_undone": False,
+            "source_action_id": source.action_id,
+        }
 
     def list_plan_actions(self, plan_id: str) -> list[AgentActionRecord]:
         with _connect() as conn, conn.cursor() as cur:
@@ -1729,7 +2332,7 @@ class LakebaseDraftOrderStore:
         with _connect() as conn:
             with conn.transaction(), conn.cursor() as cur:
                 cur.execute(
-                    "SELECT account_id, status, version FROM draft_orders "
+                    "SELECT account_id, status, version, revision_number FROM draft_orders "
                     "WHERE draft_order_id = %s FOR UPDATE",
                     (draft_order_id,),
                 )
@@ -1746,6 +2349,21 @@ class LakebaseDraftOrderStore:
                         f"Draft version {expected_version} is stale; "
                         f"current version is {current_version}."
                     )
+                if "commercial_snapshot" in payload:
+                    from .sales_workspace import validate_quote_commit
+                    candidate = DraftOrder(
+                        draft_order_id=draft_order_id, account_id=header["account_id"],
+                        status=header["status"], version=current_version,
+                        revision_number=int(header.get("revision_number") or 1), line_items=line_items,
+                    )
+                    self._recalculate(candidate)
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('cpq-admin-settings',0))")
+                    cur.execute("SELECT payload FROM admin_settings WHERE settings_key='global' FOR SHARE")
+                    settings_row = cur.fetchone()
+                    policy = CPQAdminSettings.model_validate(settings_row["payload"] if settings_row else {})
+                    validate_quote_commit(self, candidate, payload, cur=cur,
+                                          threshold=policy.behavior.approval_threshold,
+                                          behavior=policy.behavior.model_dump(mode="json"))
                 cur.execute(
                     "DELETE FROM draft_line_items WHERE draft_order_id = %s",
                     (draft_order_id,),
@@ -1813,7 +2431,8 @@ class LakebaseDraftOrderStore:
         updated_by: str,
     ) -> CPQAdminSettings:
         payload = settings.model_dump(mode="json")
-        with _connect() as conn, conn.cursor() as cur:
+        with _connect() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('cpq-admin-settings',0))")
             cur.execute(
                 "INSERT INTO admin_settings (settings_key, payload, updated_by) "
                 "VALUES (%s, %s, %s) "

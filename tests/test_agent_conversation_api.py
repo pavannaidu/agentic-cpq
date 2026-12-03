@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "app"))
@@ -10,6 +11,52 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "app"))
 from server.databricks_api import ConversationalAgentOutput  # noqa: E402
 from server.main import app  # noqa: E402
 from server.openai_agent import encode_genie_conversation_reference  # noqa: E402
+
+
+@pytest.mark.parametrize("transport", ["query", "stream"])
+def test_generated_review_receives_server_lifecycle_and_preserves_quote(monkeypatch, transport):
+    from server import main
+    from server.state import DraftOrderStore
+
+    memory = DraftOrderStore()
+    draft = memory.create("acct-riverfront", owner_email="local-seller@example.invalid")
+    generated = memory.commit_quote(
+        draft.draft_order_id, {"quote_id": "Q-LIFECYCLE"},
+        expected_version=draft.version, line_items=[],
+    )
+    seen = []
+
+    class Reviewer:
+        async def query(self, **kwargs):
+            seen.append(kwargs)
+            raise ConversationalAgentOutput(
+                answer="This generated quote already has a PDF.", query=kwargs["query"],
+                endpoint_name="test-model", agent_provider="openai_agents_sdk",
+            )
+
+        async def stream(self, **kwargs):
+            seen.append(kwargs)
+            yield {"kind": "conversation", "payload": {"answer": "This generated quote already has a PDF."}}
+
+    monkeypatch.setattr(main, "store", memory)
+    monkeypatch.setattr(main, "agent_client", Reviewer())
+    response = TestClient(app).post(f"/api/agent/{transport}", json={
+        "query": "Review this quote", "draft_order_id": draft.draft_order_id,
+        "expected_revision": generated.version,
+        "quote_state": {"status": "draft", "quote_id": "forged", "version": 999},
+    })
+    assert response.status_code == 200
+    assert "already has a PDF" in response.text
+    assert len(seen) == 1
+    assert {key: seen[0]["quote_state"][key] for key in ("status", "quote_id", "revision_number", "version")} == {
+        "status": "quote-created", "quote_id": "Q-LIFECYCLE",
+        "revision_number": 1, "version": generated.version,
+    }
+    assert seen[0]["quote_state"]["approval"]["status"] == "not_required"
+    assert seen[0]["quote_state"]["customer_status"] == "not_sent"
+    assert seen[0]["quote_state"]["quote_details"]["quote_name"] == ""
+    assert memory.get(draft.draft_order_id) == generated
+    assert memory.get_quote("Q-LIFECYCLE") == {"quote_id": "Q-LIFECYCLE"}
 
 
 def test_agent_stream_emits_conversation_event_for_non_json_output(monkeypatch) -> None:

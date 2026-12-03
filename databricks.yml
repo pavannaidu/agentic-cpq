@@ -1,5 +1,5 @@
 bundle:
-  name: hs-cpq-demo
+  name: agentic-cpq
 
 include:
   - resources/*.yml
@@ -21,7 +21,10 @@ variables:
     default: pavan_naidu_catalog
   schema:
     description: Schema for the Agentic CPQ demo objects.
-    default: hs_cpq_demo
+    default: agentic_cpq
+  reference_schema:
+    description: Unity Catalog and Postgres schema for the synced reference tables.
+    default: agentic_cpq_ref
   # Retained only so bundle deployment does not delete the former document
   # volume during the non-destructive migration. Runtime jobs do not use it.
   docs_volume:
@@ -35,12 +38,21 @@ variables:
   warehouse_id:
     description: SQL warehouse used by the Genie space.
     default: fb3b5c1dee0b9d55
+  trace_experiment_id:
+    description: MLflow experiment bound to the app for Agent Bricks tracing; override for production.
+    default: "3217826728786422"
   lakebase_instance:
     description: Lakebase (managed Postgres) database instance backing quotes + catalog.
     default: dbdemosonlinestorepavannaidu
   lakebase_database:
     description: Postgres database created inside the Lakebase instance.
-    default: hs_cpq
+    default: agentic_cpq
+  postgres_branch:
+    description: Current Postgres branch resource bound to the Databricks App; override for a separate production branch.
+    default: projects/dbdemosonlinestorepavannaidu/branches/production
+  postgres_database:
+    description: Stable Postgres database resource bound to the Databricks App; override for a separate production database.
+    default: projects/dbdemosonlinestorepavannaidu/branches/production/databases/db-kr8b-70c8v56wih
   jobs_spark_version:
     description: Databricks Runtime used for bootstrap jobs.
     default: 15.4.x-scala2.12
@@ -49,10 +61,10 @@ variables:
     default: i3.xlarge
   agent_prefix:
     description: Prefix used for the Genie Agent title.
-    default: hs-cpq
-  app_name_prefix:
-    description: Prefix for the Databricks App resource.
-    default: hs-cpq-seller-demo
+    default: agentic-cpq
+  app_name:
+    description: Databricks App name; lowercase letters, digits, and hyphens, with a maximum of 30 characters.
+    default: agentic-cpq
   demo_owner_group:
     description: Group that can manage bundle jobs.
     default: users
@@ -63,11 +75,19 @@ variables:
 targets:
   dev:
     default: true
-    mode: development
+    # Explicit presets keep schema names aligned with the source-table bindings.
+    # Development mode replaces an empty name prefix with a user-specific one.
+    presets:
+      name_prefix: ""
+      jobs_max_concurrent_runs: 4
+      pipelines_development: true
+      trigger_pause_status: PAUSED
+      tags:
+        dev: ${workspace.current_user.short_name}
     workspace:
       profile: FEVM
     variables:
-      schema: hs_cpq_demo_dev
+      schema: agentic_cpq_dev
       genie_space_id: 01f163adaafc189e852effe4bdced3a8
 
   prod:
@@ -75,6 +95,7 @@ targets:
     workspace:
       profile: FEVM
     variables:
-      schema: hs_cpq_demo_prod
+      schema: agentic_cpq_prod
+      app_name: agentic-cpq-prod
     run_as:
       service_principal_name: ${var.run_as_service_principal}

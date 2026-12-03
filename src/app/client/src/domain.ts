@@ -40,6 +40,13 @@ export function lineTotal(line: DraftLineItem): number {
   return Number(line.total_price ?? line.unit_price * line.quantity);
 }
 
+export function pricingApprovalReason(reason?: string | null): string {
+  // Older saved lines name a manager; the quote approval determines the reviewer.
+  return (reason ?? "")
+    .replace(/\brequires manager review\b/gi, "requires pricing approval")
+    .replace(/\bmanager review required\b/gi, "Pricing approval required");
+}
+
 export function groupQuoteLines(lines: DraftLineItem[]): Array<{ parent: DraftLineItem; children: DraftLineItem[] }> {
   const children = new Map<string, DraftLineItem[]>();
   for (const line of lines) {
@@ -57,7 +64,7 @@ export function groupQuoteLines(lines: DraftLineItem[]): Array<{ parent: DraftLi
 }
 
 export function sanitizeDraftForRole<T extends { line_items: DraftLineItem[] }>(order: T, role: ViewRole): T {
-  if (role === "manager") return order;
+  if (role !== "seller") return order;
   return {
     ...order,
     line_items: order.line_items.map(({ supplier_cost: _supplierCost, gross_margin_pct: _margin, overpay_amount: _overpay, legacy_supplier_cost: _legacy, correct_supplier_cost: _correct, ...line }) => line),
@@ -65,7 +72,7 @@ export function sanitizeDraftForRole<T extends { line_items: DraftLineItem[] }>(
 }
 
 export function sanitizeRecommendationForRole(recommendation: Recommendation, role: ViewRole): Recommendation {
-  if (role === "manager") return recommendation;
+  if (role !== "seller") return recommendation;
   return {
     ...recommendation,
     items: recommendation.items.map(({ supplier_cost: _supplierCost, gross_margin_pct: _margin, overpay_amount: _overpay, legacy_supplier_cost: _legacy, correct_supplier_cost: _correct, ...line }) => line),
@@ -74,7 +81,12 @@ export function sanitizeRecommendationForRole(recommendation: Recommendation, ro
   };
 }
 
-export function computeQuoteDiff(current: DraftLineItem[], proposed: DraftLineItem[], mode: "add" | "replace" = "add"): QuoteDiff {
+export function computeQuoteDiff(
+  current: DraftLineItem[],
+  proposed: DraftLineItem[],
+  mode: "add" | "replace" = "add",
+  approvalThreshold = QUOTE_APPROVAL_THRESHOLD,
+): QuoteDiff {
   const currentByKey = new Map(current.map((line) => [lineKey(line), line]));
   const proposedByKey = new Map(proposed.map((line) => [lineKey(line), line]));
   const added = proposed.filter((line) => !currentByKey.has(lineKey(line)));
@@ -104,8 +116,8 @@ export function computeQuoteDiff(current: DraftLineItem[], proposed: DraftLineIt
     currentTotal,
     proposedTotal,
     delta: proposedTotal - currentTotal,
-    currentApproval: current.some((line) => Boolean(line.approval_required)),
-    proposedApproval: resultLines.some((line) => Boolean(line.approval_required)),
+    currentApproval: currentTotal > approvalThreshold || current.some((line) => Boolean(line.approval_required)),
+    proposedApproval: proposedTotal > approvalThreshold || resultLines.some((line) => Boolean(line.approval_required)),
     protectionTotal: resultLines.filter((line) => line.is_addon).reduce((sum, line) => sum + lineTotal(line), 0),
     resultLines,
   };

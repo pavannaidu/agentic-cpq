@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from collections import Counter
+from pathlib import Path
 
 from agentic_cpq_demo.demo_data import (
     ACCOUNTS,
@@ -10,11 +11,14 @@ from agentic_cpq_demo.demo_data import (
     TABLE_NAMES,
     build_genie_serialized_space,
     build_inventory_rows,
+    build_installed_base_rows,
     build_equipment_order_history_rows,
     build_pricebook_rows,
     build_supplier_price_book_rows,
     build_supplier_segment_pricing_rows,
     build_warranty_eligibility_rows,
+    care_plan_unit_price,
+    recommended_price,
 )
 
 
@@ -59,6 +63,68 @@ class SupplierSegmentPricingQualityTests(unittest.TestCase):
 
 
 class SearchableDemoDataQualityTests(unittest.TestCase):
+    def test_planning_catalog_has_one_explicit_quantity_scope_per_product(self) -> None:
+        known_scopes = {
+            "scope:per_room", "scope:shared_site", "scope:procedure_stock",
+            "scope:per_covered_unit", "scope:narrative_only",
+        }
+        for product in PRODUCTS:
+            scopes = {tag for tag in product["bundle_tags"] if tag.startswith("scope:")}
+            self.assertEqual(len(scopes), 1, product["sku"])
+            self.assertTrue(scopes <= known_scopes, product["sku"])
+
+    def test_existing_catalog_supports_distinct_room_and_shared_scope_choices(self) -> None:
+        by_sku = {product["sku"]: product for product in PRODUCTS}
+        essential = {
+            product["sku"] for product in PRODUCTS
+            if "tier:essential" in product["bundle_tags"]
+        }
+        self.assertEqual(essential, {
+            "EQUIP-CHAIR-500", "EQUIP-CHAIR-CORE", "EQUIP-DELIVERY-300", "SUPPLY-START-050", "SERV-INSTALL-01",
+        })
+        for sku in essential:
+            self.assertIn("scope:per_room", by_sku[sku]["bundle_tags"])
+            self.assertIn("tier:complete", by_sku[sku]["bundle_tags"])
+            self.assertIn("tier:future_ready", by_sku[sku]["bundle_tags"])
+        for sku in ("EQUIP-COMPRESS-200", "STERI-M11-90", "SCANNER-CHAIR-01"):
+            self.assertIn("scope:shared_site", by_sku[sku]["bundle_tags"])
+            self.assertIn("capacity:verify", by_sku[sku]["bundle_tags"])
+        self.assertIn("includes:integrated_light", by_sku["EQUIP-CHAIR-500"]["bundle_tags"])
+        self.assertIn("overlap:chair_integrated_light", by_sku["EQUIP-LIGHT-LED-210"]["bundle_tags"])
+        self.assertNotIn("tier:essential", by_sku["EQUIP-LIGHT-LED-210"]["bundle_tags"])
+
+    def test_standard_chair_room_cost_exposes_budget_tradeoff(self) -> None:
+        rules = {row["sku"]: row for row in build_warranty_eligibility_rows()}
+        per_room_total = 0.0
+        for product in PRODUCTS:
+            # Tier tags identify alternatives, not a cart containing every chair.
+            if "tier:essential" not in product["bundle_tags"] or product["sku"] == "EQUIP-CHAIR-CORE":
+                continue
+            per_room_total += recommended_price(product, "mid-market")
+            rule = rules[product["sku"]]
+            if rule["eligible"]:
+                per_room_total += care_plan_unit_price(product, "mid-market", rule["care_plan_pct"])
+        self.assertAlmostEqual(per_room_total, 40766.0)
+        self.assertAlmostEqual(per_room_total * 2, 81532.0)
+        self.assertAlmostEqual(per_room_total * 3, 122298.0)
+        self.assertGreater(per_room_total * 2, 80_000)
+
+    def test_installed_base_does_not_invent_spare_capacity(self) -> None:
+        installed = build_installed_base_rows()
+        self.assertTrue(installed)
+        self.assertEqual({row["status"] for row in installed}, {"active"})
+        self.assertFalse(any("spare_quantity" in row or "available_qty" in row for row in installed))
+        serialized = json.loads(build_genie_serialized_space("catalog", "schema", "cpq_guidance"))
+        installed_table = next(table for table in serialized["data_sources"]["tables"] if table["identifier"].endswith(".installed_base"))
+        self.assertIn("does not prove spare expansion capacity", installed_table["description"][0])
+
+    def test_deployment_catalog_mirror_matches_shared_source(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(
+            (root / "src/shared/agentic_cpq_demo/demo_data.py").read_bytes(),
+            (root / "src/app/agentic_cpq_demo/demo_data.py").read_bytes(),
+        )
+
     def test_expanded_catalog_has_unique_skus_and_expected_categories(self) -> None:
         skus = [product["sku"] for product in PRODUCTS]
         added_skus = {

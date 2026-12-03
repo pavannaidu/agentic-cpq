@@ -5,13 +5,14 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import secrets
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -33,6 +34,7 @@ from .agent_plans import (
     verify_confirmation_token,
 )
 from .auth import ActorContext, actor_from_request
+from .agent_execution import current_execution, trace_operation
 from .config import get_settings
 from .databricks_api import (
     ConversationalAgentOutput,
@@ -41,6 +43,7 @@ from .databricks_api import (
     warranty_rules_by_sku,
 )
 from .openai_agent import OpenAIAgentClient, encode_genie_conversation_reference
+from .catalog_search import search_catalog
 from .models import (
     AddLineRequest,
     ApplyRecommendationRequest,
@@ -62,8 +65,10 @@ from .models import (
     SellerQueryRequest,
     SetPriceRequest,
     UpdateDraftOrderRequest,
+    UndoAgentEditRequest,
 )
 from . import lakebase
+from . import sales_workspace as sales
 from .redaction import (
     redact_conversation_for_view,
     redact_line_items_for_view,
@@ -82,6 +87,7 @@ static_root = Path(__file__).resolve().parents[1] / "static"
 # fall back to the in-memory store so local dev and tests work with no database.
 _lakebase_active = lakebase.lakebase_configured()
 store = lakebase.LakebaseDraftOrderStore() if _lakebase_active else DraftOrderStore()
+sales.configure_store(lambda: store)
 agent_client = OpenAIAgentClient(settings)
 QUOTE_APPROVAL_THRESHOLD = 80_000.0
 
@@ -147,6 +153,68 @@ def _conflict(exc: DraftConflict) -> HTTPException:
     return HTTPException(status_code=409, detail=str(exc))
 
 
+def _resolve_thread(
+    draft_order_id: str,
+    thread_id: str | None,
+    *,
+    actor: ActorContext | None = None,
+    view_role: str = "seller",
+) -> str:
+    """Resolve within an already-authorized quote; no active-thread pointer exists."""
+    try:
+        return store.resolve_conversation_thread(
+            draft_order_id,
+            thread_id,
+            author_email=actor.email if actor else None,
+            author_role=actor.authorize_view(view_role) if actor else None,
+            author_name=actor.username if actor else None,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Conversation thread not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _thread_payload(thread: dict[str, object], view_role: str) -> dict[str, object]:
+    projected = copy.deepcopy(thread)
+    title = redact_conversation_for_view(
+        [{"role": "user", "content": str(projected.get("title") or "New thread")}], view_role,
+    )
+    projected["title"] = title[0]["content"]
+    return projected
+
+
+def _conversation_write_kwargs(
+    request: SellerQueryRequest, actor: ActorContext | None = None,
+) -> dict[str, object]:
+    execution = current_execution()
+    if (
+        execution is not None and execution.conversation_thread_id is not None
+        and execution.conversation_thread_id != request.conversation_thread_id
+    ):
+        raise DraftConflict("Invocation result belongs to another conversation thread.")
+    return {
+        "thread_id": request.conversation_thread_id,
+        "author_email": actor.email if actor else getattr(execution, "actor_email", None),
+        "author_name": actor.username if actor else getattr(execution, "actor_name", None),
+        "author_role": actor.authorize_view(request.view_role) if actor else getattr(execution, "view_role", None),
+    }
+
+
+def _plan_thread(plan: QuotePlan) -> str:
+    return _resolve_thread(
+        plan.draft_order_id, str(plan.metadata.get("conversation_thread_id") or "").strip() or None,
+    )
+
+
+def _quote_thread_plan_state(draft_order_id: str) -> dict[str, object]:
+    plan = store.get_active_plan(draft_order_id)
+    return {
+        "has_active_plan": plan is not None,
+        "active_plan_thread_id": _plan_thread(plan) if plan is not None else None,
+    }
+
+
 def _plan_payload(plan: QuotePlan, view_role: str) -> dict[str, object]:
     return redact_quote_plan_for_view(plan.model_dump(mode="json"), view_role)
 
@@ -155,7 +223,9 @@ def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-def _load_plan(plan_id: str, actor: ActorContext) -> tuple[QuotePlan, DraftOrder]:
+def _load_plan(
+    plan_id: str, actor: ActorContext, conversation_thread_id: str | None = None,
+) -> tuple[QuotePlan, DraftOrder]:
     try:
         plan = store.get_plan(plan_id)
     except KeyError as exc:
@@ -163,6 +233,10 @@ def _load_plan(plan_id: str, actor: ActorContext) -> tuple[QuotePlan, DraftOrder
     order = _owned_order(plan.draft_order_id, actor)
     if plan.account_id != order.account_id:
         raise HTTPException(status_code=409, detail="Quote plan account no longer matches its draft.")
+    if conversation_thread_id is not None and _resolve_thread(
+        order.draft_order_id, conversation_thread_id, actor=actor,
+    ) != _plan_thread(plan):
+        raise HTTPException(status_code=409, detail="Quote plan belongs to another conversation thread.")
     return plan, order
 
 
@@ -316,6 +390,7 @@ def _canonicalize_plan_scenarios(
     *,
     persisted_plan_id: str,
     draft_version: int,
+    conversation_thread_id: str | None = None,
 ) -> tuple[list[QuoteScenario], str | None]:
     """Persist full deterministic recommendations before exposing plan references."""
 
@@ -341,12 +416,14 @@ def _canonicalize_plan_scenarios(
             {
                 "plan_id": persisted_plan_id,
                 "scenario_id": scenario.scenario_id,
+                "conversation_thread_id": conversation_thread_id,
             }
         )
         stored_payload = store.set_latest_recommendation(
             plan.draft_order_id,
             recommendation_payload,
             draft_version=draft_version,
+            thread_id=conversation_thread_id,
         )
         stored_recommendation = CartRecommendation.model_validate(stored_payload)
         canonical_by_index[index] = scenario.model_copy(
@@ -388,6 +465,7 @@ def _persist_planner_result(
         planned,
         persisted_plan_id=current.plan_id,
         draft_version=current.base_draft_version,
+        conversation_thread_id=_plan_thread(current),
     )
     latest_order = store.get(current.draft_order_id)
     if latest_order.version != current.base_draft_version:
@@ -418,6 +496,11 @@ def _persist_planner_result(
     )
     merged_metadata = copy.deepcopy(current.metadata)
     merged_metadata.update(planned.metadata)
+    for trusted_key in ("conversation_thread_id", "runtime_invocation_id", "runtime_resume_invocation_id"):
+        if trusted_key in current.metadata:
+            merged_metadata[trusted_key] = copy.deepcopy(current.metadata[trusted_key])
+        else:
+            merged_metadata.pop(trusted_key, None)
     updated = store.update_plan(
         current.plan_id,
         expected_revision=current.revision,
@@ -454,6 +537,9 @@ def _new_plan_skeleton(
             detail="A persisted draft is required for goal-to-quote planning.",
         )
     order = _owned_order(request.draft_order_id, actor)
+    request.conversation_thread_id = _resolve_thread(
+        order.draft_order_id, request.conversation_thread_id, actor=actor, view_role=request.view_role,
+    )
     if order.status == "quote-created":
         raise HTTPException(
             status_code=409,
@@ -464,10 +550,39 @@ def _new_plan_skeleton(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Draft order not found") from exc
     if active is not None and order.version != _plan_bound_draft_version(active):
-        _mark_plan_stale(
+        active = _mark_plan_stale(
             active,
             current_draft_version=order.version,
             actor_email=actor.email,
+        )
+    execution = current_execution()
+    if (
+        active is not None
+        and execution is not None
+        and active.metadata.get("runtime_invocation_id") == execution.invocation_id
+        and active.base_draft_version == draft_version
+    ):
+        # OpenAI recovery replays application input. Reuse this invocation's
+        # persisted plan instead of creating another plan or retiring its result.
+        return active
+    if active is not None and active.status not in TERMINAL_PLAN_STATUSES:
+        if active.status in {PlanStatus.PLANNING, PlanStatus.APPLYING}:
+            raise HTTPException(status_code=409, detail="The current quote request is still running.")
+        # A new conversational goal replaces the old proposal, never its quote
+        # lines. Applied-edit checkpoints remain available for one-step Undo.
+        retired = store.update_plan(
+            active.plan_id,
+            expected_revision=active.revision,
+            status=PlanStatus.STALE,
+            action_proposal=None,
+            error_message="A newer quote request replaced this plan.",
+        )
+        store.append_plan_action(
+            retired.plan_id,
+            "plan_superseded",
+            actor.email,
+            plan_revision=retired.revision,
+            draft_version=order.version,
         )
     skeleton = QuotePlan(
         account_id=account_id,
@@ -496,7 +611,12 @@ def _new_plan_skeleton(
             ),
         ],
         created_by=actor.email,
-        metadata={"agent_framework": "openai-agents", "write_policy": "confirm_before_write"},
+        metadata={
+            "agent_framework": "openai-agents",
+            "write_policy": "confirm_before_write",
+            "conversation_thread_id": request.conversation_thread_id,
+            **({"runtime_invocation_id": execution.invocation_id} if execution else {}),
+        },
     )
     try:
         return store.create_plan(skeleton, actor.email)
@@ -516,6 +636,7 @@ async def _complete_new_plan(
     conversation_history: list[ConversationTurn],
     last_recommendation: dict[str, object],
     genie_conversation_id: str | None,
+    quote_state: dict[str, object] | None = None,
 ) -> QuotePlan:
     admin_settings = _current_admin_settings()
     try:
@@ -525,6 +646,7 @@ async def _complete_new_plan(
             draft_order_id=skeleton.draft_order_id,
             draft_version=skeleton.base_draft_version,
             current_order_lines=current_lines,
+            quote_state=quote_state,
             conversation_history=[turn.model_dump() for turn in conversation_history],
             last_recommendation=last_recommendation,
             plan_id=skeleton.plan_id,
@@ -543,7 +665,7 @@ async def _complete_new_plan(
             planned,
             actor_email=actor.email,
         )
-        await asyncio.to_thread(_remember_plan_turn, request, result)
+        await asyncio.to_thread(_remember_plan_turn, request, result, actor=actor)
         return result
     except Exception as exc:
         await asyncio.to_thread(_fail_plan, skeleton.plan_id, actor.email)
@@ -574,7 +696,9 @@ def _fail_plan(plan_id: str, actor_email: str) -> QuotePlan | None:
         return None
 
 
-def _remember_plan_turn(request: SellerQueryRequest, plan: QuotePlan) -> None:
+def _remember_plan_turn(
+    request: SellerQueryRequest, plan: QuotePlan, *, actor: ActorContext | None = None,
+) -> None:
     if not request.draft_order_id:
         return
     response = str(
@@ -586,6 +710,22 @@ def _remember_plan_turn(request: SellerQueryRequest, plan: QuotePlan) -> None:
             else "Quote plan prepared."
         )
     ).strip()
+    execution = current_execution()
+    if execution is not None:
+        store.commit_agent_result(
+            request.draft_order_id,
+            execution.invocation_id,
+            "plan",
+            plan.model_dump(mode="json"),
+            [
+                ConversationTurn(role="user", content=request.query),
+                ConversationTurn(role="assistant", content=response),
+            ],
+            draft_version=plan.base_draft_version,
+            genie_conversation_id=_genie_conversation_reference(plan.model_dump(mode="json")) or None,
+            **_conversation_write_kwargs(request, actor),
+        )
+        return
     try:
         store.append_conversation_turns(
             request.draft_order_id,
@@ -593,6 +733,7 @@ def _remember_plan_turn(request: SellerQueryRequest, plan: QuotePlan) -> None:
                 ConversationTurn(role="user", content=request.query),
                 ConversationTurn(role="assistant", content=response),
             ],
+            **_conversation_write_kwargs(request, actor),
         )
     except KeyError:
         return
@@ -735,6 +876,14 @@ def _refresh_plan_confirmation(
     order: DraftOrder,
     actor: ActorContext,
 ) -> QuotePlan:
+    if plan.status in {PlanStatus.AWAITING_APPROVAL, PlanStatus.READY_FOR_PDF}:
+        needs_approval = _approval_required(order)
+        if (plan.status == PlanStatus.AWAITING_APPROVAL and not needs_approval) or (
+            plan.status == PlanStatus.READY_FOR_PDF and needs_approval
+        ):
+            return _finalize_applied_plan(
+                plan, order, expected_plan_revision=plan.revision, actor_email=actor.email,
+            )
     action_type = (
         "apply_scenario"
         if plan.status == PlanStatus.READY
@@ -796,10 +945,11 @@ def _refresh_plan_confirmation(
 
 def _approval_required(order: DraftOrder) -> bool:
     threshold = _current_admin_settings().behavior.approval_threshold
-    return bool(
+    triggered = bool(
         order.grand_total > threshold
         or any(line.approval_required for line in order.line_items)
     )
+    return triggered and sales.repository(store).approval(order, threshold=threshold)["status"] != "approved"
 
 
 def _draft_lines_fingerprint(lines: list[DraftLineItem]) -> str:
@@ -998,12 +1148,26 @@ def _complete_plan_for_legacy_pdf(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    local_runtime = os.getenv("DATABRICKS_AGENTBRICKS_RUNTIME_STORE_LOCAL", "").lower() == "true"
+    if (
+        agent_runtime is not None
+        and settings.is_databricks_app
+        and not local_runtime
+        and not _lakebase_active
+    ):
+        raise RuntimeError(
+            "A deployed CPQ Agent Bricks app requires a persistent CPQ Lakebase database resource."
+        )
     if _lakebase_active:
         try:
             lakebase.init_schema()
             logger.info("Lakebase store active: transactional schema ready; reference data from cpq_ref.")
         except Exception:
             logger.exception("Lakebase initialization failed.")
+            if agent_runtime is not None:
+                # Recovered work must not start against a missing/incomplete
+                # canonical-result ledger or an unapplied schema migration.
+                raise
     else:
         logger.info("Lakebase not configured; using in-memory store.")
     try:
@@ -1012,7 +1176,112 @@ async def lifespan(_: FastAPI):
         await agent_client.close()
 
 
-app = FastAPI(title="Agentic CPQ", lifespan=lifespan)
+async def _prepare_runtime_request(
+    request: SellerQueryRequest,
+    actor: ActorContext,
+) -> tuple[str, int | None]:
+    if request.resume_plan is not None:
+        plan, _ = await asyncio.to_thread(
+            _load_plan, request.resume_plan.plan_id, actor, request.conversation_thread_id,
+        )
+        if request.draft_order_id != plan.draft_order_id or (
+            request.account_id is not None and request.account_id != plan.account_id
+        ):
+            raise HTTPException(status_code=409, detail="The clarification must use its plan's quote and account.")
+        if request.conversation_thread_id is None:
+            request.conversation_thread_id = _plan_thread(plan)
+    context = await asyncio.to_thread(_agent_request_context, request, actor)
+    return context[0], context[4]
+
+
+async def _runtime_worker(request: SellerQueryRequest, actor: ActorContext):
+    """Translate the existing CPQ event contract into a real runtime invocation.
+
+    Only the authenticated adapter constructs this actor. No access token is
+    serialized into the Runtime Store or reconstructed HTTP request.
+    """
+    execution = current_execution()
+    if execution and request.draft_order_id:
+        _owned_order(request.draft_order_id, actor)
+        request.conversation_thread_id = _resolve_thread(
+            request.draft_order_id, request.conversation_thread_id, actor=actor, view_role=request.view_role,
+        )
+        saved = await asyncio.to_thread(
+            store.get_agent_result, request.draft_order_id, execution.invocation_id,
+            thread_id=request.conversation_thread_id,
+        )
+        if saved:
+            payload = saved["payload"]
+            view = actor.authorize_view(request.view_role)
+            if saved["event"] == "recommendation":
+                payload = redact_recommendation_for_view(payload, view)
+            elif saved["event"] == "plan":
+                payload = redact_quote_plan_for_view(payload, view)
+            yield {"event": saved["event"], "payload": payload}
+            yield {"event": "done", "payload": {}}
+            return
+    http_request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/agent/stream",
+        "headers": [
+            (b"x-forwarded-email", actor.email.encode()),
+            (b"x-forwarded-preferred-username", actor.username.encode()),
+        ] if actor.authenticated else [],
+    })
+    with trace_operation("Agentic CPQ · OpenAI Agents SDK", {
+        "draft_order_id": request.draft_order_id,
+        "view_role": actor.authorize_view(request.view_role),
+        "framework": "openai-agents",
+    }) as span:
+        if span is not None:
+            logger.info("Agent invocation %s trace_id=%s", execution.invocation_id, span.trace_id)
+        if request.resume_plan is not None:
+            payload = await resume_agent_plan(
+                request.resume_plan.plan_id,
+                PlanResumeRequest(
+                    input=request.query,
+                    invocation_id=request.invocation_id,
+                    expected_plan_revision=request.resume_plan.expected_plan_revision,
+                    expected_draft_version=request.expected_revision,
+                    view_role=request.view_role,
+                    conversation_thread_id=request.conversation_thread_id,
+                ),
+                http_request,
+                Response(),
+            )
+            if span is not None:
+                span.set_outputs({"event": "plan", "payload": payload})
+            yield {"event": "plan", "payload": payload}
+            yield {"event": "done", "payload": {}}
+            return
+        response = await agent_stream(request, http_request)
+        async for chunk in response.body_iterator:
+            text = chunk.decode() if isinstance(chunk, bytes) else chunk
+            event_name, payload = "message", None
+            for line in text.splitlines():
+                if line.startswith("event: "):
+                    event_name = line[7:]
+                elif line.startswith("data: "):
+                    payload = json.loads(line[6:])
+            if payload is not None:
+                if span is not None and event_name in {"plan", "recommendation", "conversation"}:
+                    span.set_outputs({"event": event_name, "payload": payload})
+                yield {"event": event_name, "payload": payload}
+
+
+agent_runtime = None
+if os.environ.get("AGENTIC_CPQ_AGENT_RUNTIME", "").lower() == "agentbricks":
+    from .agent_runtime import CPQAgentRuntime
+
+    agent_runtime = CPQAgentRuntime(
+        lifespan=lifespan,
+        worker=_runtime_worker,
+        prepare=_prepare_runtime_request,
+    )
+    app = agent_runtime.app
+else:
+    app = FastAPI(title="Agentic CPQ", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=static_root), name="static")
 
 
@@ -1027,8 +1296,16 @@ def info() -> FileResponse:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, object]:
+    return {
+        "status": "ok",
+        **({
+            "agent_runtime": "agentbricks",
+            "agent_framework": "openai-agents",
+            "durable": agent_runtime.is_durable,
+            "cpq_store": "lakebase" if _lakebase_active else "memory",
+        } if agent_runtime else {}),
+    }
 
 
 @app.get("/api/me")
@@ -1128,7 +1405,7 @@ def bootstrap_state(
         "app_name": settings.databricks_app_name,
         "environment": settings.environment,
         "default_account_id": settings.default_account_id,
-        "accounts": lakebase.get_accounts(),
+        "accounts": sales.merge_accounts(lakebase.get_accounts()),
         "source_freshness": lakebase.get_source_freshness(),
         "product_snapshot": products,
         "agent_names": {
@@ -1146,39 +1423,31 @@ async def products_search(
     q: str = "",
     category: str = "",
     view_role: str = "seller",
+    account_id: str = "",
+    draft_order_id: str = "",
 ) -> dict[str, object]:
-    """Rank a bounded governed catalog snapshot and return authoritative rows."""
+    """Search Lakebase with account pricing and authoritative quote context."""
     actor = _actor(http_request)
-    effective_view = actor.authorize_view(view_role)
-    query = q.strip()
-    cat = category.strip() or None
-    candidates = lakebase.get_products()
-    if cat:
-        candidates = [
-            product
-            for product in candidates
-            if str(product.get("category") or "").casefold() == cat.casefold()
-        ]
-    ranked = await agent_client.search_governed_candidates(
-        kind="products",
-        query=query,
-        candidates=candidates,
-        limit=24,
-    )
-    results = ranked["results"]
-    if effective_view == "seller":
-        results = [
-            {key: value for key, value in product.items() if key != "doc_source"}
-            for product in results
-        ]
-    return {
-        "results": results,
-        "source": "lakebase",
-        "metadata": {
-            "mode": ranked["mode"],
-            "fallback_used": ranked["fallback_used"],
-        },
-    }
+    actor.authorize_view(view_role)
+    current_lines = []
+    account = account_id.strip() or settings.default_account_id
+    if draft_order_id.strip():
+        order = await asyncio.to_thread(_owned_order, draft_order_id.strip(), actor)
+        account = _enforce_order_account(account_id.strip() or None, order.account_id)
+        current_lines = order.line_items
+    elif not any(row["account_id"] == account for row in await asyncio.to_thread(lambda: sales.merge_accounts(lakebase.get_accounts()))):
+        raise HTTPException(status_code=404, detail="Account not found.")
+    try:
+        return await asyncio.to_thread(
+            search_catalog,
+            q.strip(),
+            account_id=account,
+            category=category.strip() or None,
+            current_order_lines=current_lines,
+            limit=24,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/accounts/search")
@@ -1191,7 +1460,7 @@ async def accounts_search(
     ranked = await agent_client.search_governed_candidates(
         kind="accounts",
         query=q.strip(),
-        candidates=lakebase.get_accounts(),
+        candidates=sales.merge_accounts(lakebase.get_accounts()),
         limit=20,
     )
     return {
@@ -1230,6 +1499,7 @@ def create_draft_order(
 ) -> dict[str, object]:
     actor = _actor(http_request)
     view_role = actor.authorize_view(request.view_role)
+    sales.ensure_active_account(request.account_id)
     try:
         line_items = _rehydrate_catalog_lines(request.line_items, account_id=request.account_id)
     except ValueError as exc:
@@ -1239,7 +1509,118 @@ def create_draft_order(
         line_items=line_items,
         owner_email=actor.email,
     )
-    return redact_line_items_for_view(order.model_dump(), view_role)
+    return _order_payload(order, view_role, actor.email)
+
+
+def _order_payload(order: DraftOrder, view_role: str, actor_email: str) -> dict[str, object]:
+    allowed = ("seller",)
+    if actor_email in getattr(settings, "manager_email_allowlist", frozenset()) or (
+        actor_email == "local-seller@example.invalid" and not settings.is_databricks_app
+    ):
+        allowed += ("manager",)
+    if actor_email in getattr(settings, "vp_email_allowlist", frozenset()):
+        allowed += ("vp",)
+    order = sales.repository(store).enrich(order, ActorContext(
+        email=actor_email, username=actor_email, authenticated=True,
+        allowed_views=allowed, execution_identity="app",
+    ), view_role=view_role)
+    payload = redact_line_items_for_view(order.model_dump(), view_role)
+    checkpoint = store.get_undo_checkpoint(order.draft_order_id, actor_email)
+    available = bool(checkpoint and checkpoint["result_draft_version"] == order.version)
+    payload["undo_available"] = available
+    payload["undo_summary"] = "Restore the quote before the last assistant edit." if available else None
+    payload.update(_quote_thread_plan_state(order.draft_order_id))
+    return payload
+
+
+def _draft_read_payload(order: DraftOrder, view_role: str, actor_email: str) -> dict[str, object]:
+    """Hydrate an authorized draft from its canonical CPQ conversation."""
+    try:
+        thread_id = _resolve_thread(order.draft_order_id, None)
+        turns = store.get_conversation(order.draft_order_id, thread_id=thread_id, limit=50)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Draft order not found") from exc
+    payload = _order_payload(order, view_role, actor_email)
+    payload["conversation_history"] = redact_conversation_for_view(
+        [{"role": turn.role, "content": turn.content} for turn in turns],
+        view_role,
+    )
+    payload["conversation_thread_id"] = thread_id
+    return payload
+
+
+@app.get("/api/draft-orders/{draft_order_id}/threads")
+def list_quote_threads(
+    draft_order_id: str,
+    http_request: Request,
+    http_response: Response,
+    view_role: str = "seller",
+    limit: int = Query(default=50, ge=1, le=100),
+    before_thread_id: str | None = Query(default=None, min_length=1, max_length=160),
+) -> dict[str, object]:
+    _no_store(http_response)
+    actor = _actor(http_request)
+    view = actor.authorize_view(view_role)
+    _owned_order(draft_order_id, actor)
+    try:
+        rows = store.list_conversation_threads(
+            draft_order_id, limit=limit + 1, before_thread_id=before_thread_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Conversation thread not found.") from exc
+    has_more = len(rows) > limit
+    items = [_thread_payload(row, view) for row in rows[:limit]]
+    return {
+        "items": items,
+        "has_more": has_more,
+        "next_before_id": items[-1]["thread_id"] if has_more and items else None,
+    }
+
+
+@app.post("/api/draft-orders/{draft_order_id}/threads")
+def create_quote_thread(
+    draft_order_id: str,
+    http_request: Request,
+    http_response: Response,
+    view_role: str = "seller",
+) -> dict[str, object]:
+    _no_store(http_response)
+    actor = _actor(http_request)
+    view = actor.authorize_view(view_role)
+    _owned_order(draft_order_id, actor)
+    try:
+        thread = store.create_conversation_thread(draft_order_id, actor.email, actor_name=actor.username)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Draft order not found.") from exc
+    return {"thread": _thread_payload(thread, view)}
+
+
+@app.get("/api/draft-orders/{draft_order_id}/threads/{thread_id}")
+def get_quote_thread(
+    draft_order_id: str,
+    thread_id: str,
+    http_request: Request,
+    http_response: Response,
+    view_role: str = "seller",
+    limit: int = Query(default=50, ge=1, le=100),
+    before_id: int | None = Query(default=None, ge=1),
+) -> dict[str, object]:
+    _no_store(http_response)
+    actor = _actor(http_request)
+    view = actor.authorize_view(view_role)
+    _owned_order(draft_order_id, actor)
+    resolved = _resolve_thread(draft_order_id, thread_id, actor=actor, view_role=view)
+    try:
+        thread = store.get_conversation_thread(draft_order_id, resolved)
+        page = store.get_thread_messages(draft_order_id, resolved, limit=limit, before_id=before_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Conversation thread not found.") from exc
+    return {
+        **page,
+        **_quote_thread_plan_state(draft_order_id),
+        "thread": _thread_payload(thread, view),
+        "messages": redact_conversation_for_view(page["messages"], view),
+    }
 
 
 @app.get("/api/draft-orders/resume")
@@ -1252,9 +1633,11 @@ def resume_draft_order(
     effective_view = actor.authorize_view(view_role)
     account = account_id or settings.default_account_id
     order = store.find_resumable(account, actor.email)
+    if order is not None:
+        order = _owned_order(order.draft_order_id, actor)
     return {
         "draft": (
-            redact_line_items_for_view(order.model_dump(), effective_view)
+            _draft_read_payload(order, effective_view, actor.email)
             if order is not None
             else None
         )
@@ -1270,7 +1653,34 @@ def get_draft_order(
     actor = _actor(http_request)
     effective_view = actor.authorize_view(view_role)
     order = _owned_order(draft_order_id, actor)
-    return redact_line_items_for_view(order.model_dump(), effective_view)
+    return _draft_read_payload(order, effective_view, actor.email)
+
+
+@app.post("/api/draft-orders/{draft_order_id}/undo-agent-edit")
+def undo_agent_edit(
+    draft_order_id: str,
+    request: UndoAgentEditRequest,
+    http_request: Request,
+    http_response: Response,
+) -> dict[str, object]:
+    _no_store(http_response)
+    actor = _actor(http_request)
+    view_role = actor.authorize_view(request.view_role)
+    order = _owned_order(draft_order_id, actor)
+    sales.ensure_active_account(order.account_id)
+    try:
+        result = store.undo_last_agent_edit(
+            draft_order_id,
+            expected_version=request.expected_version,
+            actor_email=actor.email,
+            idempotency_key=request.idempotency_key,
+        )
+    except DraftConflict as exc:
+        raise _conflict(exc) from exc
+    return {
+        "order": _order_payload(result["order"], view_role, actor.email),
+        "already_undone": result["already_undone"],
+    }
 
 
 @app.post("/api/draft-orders/{draft_order_id}/revisions")
@@ -1281,12 +1691,14 @@ def create_draft_revision(
 ) -> dict[str, object]:
     actor = _actor(http_request)
     view_role = actor.authorize_view(request.view_role)
-    _owned_order(draft_order_id, actor)
+    source = _owned_order(draft_order_id, actor)
+    sales.ensure_active_account(source.account_id)
     try:
         revision = store.create_revision(draft_order_id, owner_email=actor.email)
+        sales.repository(store).copy_details(draft_order_id, revision.draft_order_id)
     except DraftConflict as exc:
         raise _conflict(exc) from exc
-    return redact_line_items_for_view(revision.model_dump(), view_role)
+    return _order_payload(revision, view_role, actor.email)
 
 
 @app.patch("/api/draft-orders/{draft_order_id}")
@@ -1313,7 +1725,7 @@ def update_draft_order(
         )
     except DraftConflict as exc:
         raise _conflict(exc) from exc
-    return redact_line_items_for_view(updated.model_dump(), view_role)
+    return _order_payload(updated, view_role, actor.email)
 
 
 def _enforce_seller_patch_price_policy(
@@ -1348,9 +1760,7 @@ def _enforce_seller_patch_price_policy(
 
 def _rehydrate_catalog_lines(lines: list[DraftLineItem], *, account_id: str) -> list[DraftLineItem]:
     """Rebuild every mutable quote line from governed catalog and care-plan data."""
-    account = lakebase.get_account(account_id)
-    if account is None:
-        raise ValueError(f"Unknown account {account_id}")
+    account = sales.ensure_active_account(account_id)
 
     admin_settings = _current_admin_settings()
     rules = warranty_rules_by_sku()
@@ -1418,8 +1828,10 @@ def _enforce_order_account(requested_account_id: str | None, order_account_id: s
 def _agent_order_context(
     request: SellerQueryRequest,
     actor: ActorContext,
-) -> tuple[str, list[DraftLineItem], int | None, str | None]:
+) -> tuple[str, list[DraftLineItem], int | None, str | None, dict[str, object]]:
     if not request.draft_order_id:
+        if request.conversation_thread_id is not None:
+            raise HTTPException(status_code=400, detail="A conversation thread requires its quote.")
         account_id = request.account_id or settings.default_account_id
         try:
             current_lines = _rehydrate_catalog_lines(
@@ -1428,12 +1840,18 @@ def _agent_order_context(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return account_id, current_lines, None, None
+        return account_id, current_lines, None, None, {}
     _owned_order(request.draft_order_id, actor)
+    request.view_role = actor.authorize_view(request.view_role)
+    request.conversation_thread_id = _resolve_thread(
+        request.draft_order_id, request.conversation_thread_id, actor=actor, view_role=request.view_role,
+    )
     try:
         order, genie_conversation_id = store.get_agent_snapshot(
             request.draft_order_id,
             expected_revision=request.expected_revision,
+            thread_id=request.conversation_thread_id,
+            view_role=request.view_role,
         )
     except DraftConflict as exc:
         raise _conflict(exc) from exc
@@ -1442,7 +1860,22 @@ def _agent_order_context(
         order.line_items,
         order.version,
         genie_conversation_id,
+        _quote_lifecycle_state(order),
     )
+
+
+def _quote_lifecycle_state(order: DraftOrder) -> dict[str, object]:
+    order = sales.repository(store).enrich(order)
+    return {
+        "status": order.status,
+        "quote_id": order.quote_id,
+        "revision_number": order.revision_number,
+        "version": order.version,
+        "quote_details": order.quote_details,
+        "approval": order.approval,
+        "customer_status": order.customer_status,
+        "po_reference": order.po_reference,
+    }
 
 
 def _agent_request_context(
@@ -1455,9 +1888,10 @@ def _agent_request_context(
     dict[str, object],
     int | None,
     str | None,
+    dict[str, object],
 ]:
     """Load all synchronous order/conversation state off the async request loop."""
-    account_id, current_lines, draft_version, genie_conversation_id = (
+    account_id, current_lines, draft_version, genie_conversation_id, quote_state = (
         _agent_order_context(request, actor)
     )
     return (
@@ -1467,6 +1901,7 @@ def _agent_request_context(
         _last_recommendation_for_request(request),
         draft_version,
         genie_conversation_id,
+        quote_state,
     )
 
 
@@ -1478,6 +1913,11 @@ async def agent_query(
 ) -> dict[str, object]:
     actor = _actor(http_request)
     view_role = actor.authorize_view(request.view_role)
+    if agent_runtime is not None and current_execution() is None:
+        _no_store(http_response)
+        payload = await agent_runtime.query(request, actor)
+        http_response.headers["X-Agent-Invocation-Id"] = str(request.invocation_id)
+        return payload
     (
         account_id,
         current_lines,
@@ -1485,6 +1925,7 @@ async def agent_query(
         last_recommendation,
         draft_version,
         genie_conversation_id,
+        quote_state,
     ) = await asyncio.to_thread(_agent_request_context, request, actor)
 
     if _request_uses_plan(request):
@@ -1511,6 +1952,7 @@ async def agent_query(
                 conversation_history=conversation_history,
                 last_recommendation=last_recommendation,
                 genie_conversation_id=genie_conversation_id,
+                quote_state=quote_state,
             )
         except DraftConflict as exc:
             raise _conflict(exc) from exc
@@ -1529,6 +1971,7 @@ async def agent_query(
             draft_order_id=request.draft_order_id,
             conversation_history=[turn.model_dump() for turn in conversation_history],
             current_order_lines=current_lines,
+            quote_state=quote_state,
             last_recommendation=last_recommendation,
             seller_email=actor.email,
             view_role=view_role,
@@ -1541,8 +1984,7 @@ async def agent_query(
         )
     except ConversationalAgentOutput as exc:
         payload = exc.payload()
-        await asyncio.to_thread(_remember_conversation_answer, request, payload)
-        return payload
+        return await asyncio.to_thread(_remember_conversation_answer, request, payload, actor=actor)
     except Exception as exc:
         logger.exception("Build agent query failed.")
         raise HTTPException(status_code=502, detail=_public_agent_error(exc)) from exc
@@ -1556,6 +1998,7 @@ async def agent_query(
         request,
         recommendation,
         draft_version,
+        actor=actor,
     )
     # Store the full recommendation (above) but return a view-appropriate copy:
     # sellers never receive supplier cost / margin / overpayment dollars.
@@ -1577,6 +2020,8 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
     """Stream agent progress and a final conversation, recommendation, or plan."""
     actor = _actor(http_request)
     view_role = actor.authorize_view(request.view_role)
+    if agent_runtime is not None and current_execution() is None:
+        return await agent_runtime.stream(request, actor)
     (
         account_id,
         current_lines,
@@ -1584,6 +2029,7 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
         last_recommendation,
         draft_version,
         genie_conversation_id,
+        quote_state,
     ) = await asyncio.to_thread(_agent_request_context, request, actor)
 
     skeleton: QuotePlan | None = None
@@ -1604,6 +2050,10 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
     async def gen():
         if skeleton is not None:
             yield _sse("plan", _plan_payload(skeleton, view_role))
+            if skeleton.status != PlanStatus.PLANNING:
+                await asyncio.to_thread(_remember_plan_turn, request, skeleton, actor=actor)
+                yield _sse("done", {})
+                return
             try:
                 planned = await _complete_new_plan(
                     skeleton,
@@ -1614,6 +2064,7 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
                     conversation_history=conversation_history,
                     last_recommendation=last_recommendation,
                     genie_conversation_id=genie_conversation_id,
+                    quote_state=quote_state,
                 )
                 yield _sse("plan", _plan_payload(planned, view_role))
                 yield _sse("done", {})
@@ -1634,6 +2085,7 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
                 draft_order_id=request.draft_order_id,
                 conversation_history=[turn.model_dump() for turn in conversation_history],
                 current_order_lines=current_lines,
+                quote_state=quote_state,
                 last_recommendation=last_recommendation,
                 seller_email=actor.email,
                 view_role=view_role,
@@ -1653,16 +2105,17 @@ async def agent_stream(request: SellerQueryRequest, http_request: Request) -> St
                         request,
                         recommendation,
                         draft_version,
+                        actor=actor,
                     )
                     yield _sse("recommendation", redact_recommendation_for_view(stored, view_role))
                 elif evt.get("kind") == "conversation":
                     payload = evt["payload"]
-                    await asyncio.to_thread(_remember_conversation_answer, request, payload)
+                    payload = await asyncio.to_thread(_remember_conversation_answer, request, payload, actor=actor)
                     yield _sse("conversation", payload)
             yield _sse("done", {})
         except ConversationalAgentOutput as exc:
             payload = exc.payload()
-            await asyncio.to_thread(_remember_conversation_answer, request, payload)
+            payload = await asyncio.to_thread(_remember_conversation_answer, request, payload, actor=actor)
             yield _sse("conversation", payload)
         except Exception as exc:  # noqa: BLE001 - surface as an SSE error; client falls back
             logger.exception("Agent stream failed.")
@@ -1681,16 +2134,22 @@ def get_active_agent_plan(
     http_request: Request,
     http_response: Response,
     view_role: str = "seller",
+    conversation_thread_id: str | None = None,
 ):
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(view_role)
     order = _owned_order(draft_order_id, actor)
+    selected_thread = _resolve_thread(
+        draft_order_id, conversation_thread_id, actor=actor, view_role=effective_view,
+    )
     try:
         plan = store.get_active_plan(draft_order_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Draft order not found") from exc
     if plan is None:
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if _plan_thread(plan) != selected_thread:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     if plan.account_id != order.account_id:
         raise HTTPException(status_code=409, detail="Quote plan account no longer matches its draft.")
@@ -1740,50 +2199,89 @@ async def resume_agent_plan(
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(request.view_role)
-    plan, order = await asyncio.to_thread(_load_plan, plan_id, actor)
+    plan, order = await asyncio.to_thread(_load_plan, plan_id, actor, request.conversation_thread_id)
+    request.conversation_thread_id = _plan_thread(plan)
+    if agent_runtime is not None and current_execution() is None:
+        runtime_request = SellerQueryRequest(
+            query=request.input,
+            invocation_id=request.invocation_id,
+            account_id=plan.account_id,
+            draft_order_id=plan.draft_order_id,
+            conversation_thread_id=request.conversation_thread_id,
+            expected_revision=request.expected_draft_version,
+            view_role=effective_view,
+            intent="build",
+            resume_plan={
+                "plan_id": plan_id,
+                "expected_plan_revision": request.expected_plan_revision,
+            },
+        )
+        payload = await agent_runtime.query(runtime_request, actor)
+        http_response.headers["X-Agent-Invocation-Id"] = str(runtime_request.invocation_id)
+        return payload
     try:
-        _validate_plan_mutation(
-            plan,
-            order,
-            expected_plan_revision=request.expected_plan_revision,
-            expected_draft_version=request.expected_draft_version,
-            actor_email=actor.email,
-        )
-        if plan.status != PlanStatus.NEEDS_INPUT:
-            raise DraftConflict("Only a plan awaiting input can be resumed.")
         clarification = request.input.strip()
-        metadata = copy.deepcopy(plan.metadata)
-        metadata.pop("clarifying_question", None)
-        clarifications = list(metadata.get("clarifications") or [])
-        clarifications.append(clarification)
-        metadata["clarifications"] = clarifications[-8:]
-        steps = [step.model_copy(deep=True) for step in plan.steps]
-        for step in steps:
-            if step.status == PlanStepStatus.NEEDS_INPUT:
-                step.status = PlanStepStatus.IN_PROGRESS
-                step.detail = "Updating quote options with the provided detail."
-        planning = await asyncio.to_thread(
-            store.update_plan,
-            plan.plan_id,
-            plan.revision,
-            status=PlanStatus.PLANNING,
-            steps=steps,
-            action_proposal=None,
-            metadata=metadata,
-        )
-        await asyncio.to_thread(
-            store.append_plan_action,
-            planning.plan_id,
-            "plan_resumed",
-            actor.email,
-            plan_revision=planning.revision,
-            draft_version=order.version,
-            payload={"input": clarification},
-        )
+        execution = current_execution()
+        replay = bool(execution and plan.metadata.get("runtime_resume_invocation_id") == execution.invocation_id)
+        if replay:
+            if order.version != request.expected_draft_version:
+                raise DraftConflict("The quote changed while this clarification was running.")
+            if plan.status != PlanStatus.PLANNING:
+                _remember_plan_turn(
+                    SellerQueryRequest(
+                        query=clarification, draft_order_id=plan.draft_order_id,
+                        conversation_thread_id=request.conversation_thread_id, view_role=effective_view,
+                    ), plan, actor=actor,
+                )
+                return _plan_payload(plan, effective_view)
+            planning = plan
+        else:
+            _validate_plan_mutation(
+                plan,
+                order,
+                expected_plan_revision=request.expected_plan_revision,
+                expected_draft_version=request.expected_draft_version,
+                actor_email=actor.email,
+            )
+            if plan.status != PlanStatus.NEEDS_INPUT:
+                raise DraftConflict("Only a plan awaiting input can be resumed.")
+            metadata = copy.deepcopy(plan.metadata)
+            metadata["conversation_thread_id"] = request.conversation_thread_id
+            metadata.pop("clarifying_question", None)
+            clarifications = list(metadata.get("clarifications") or [])
+            clarifications.append(clarification)
+            metadata["clarifications"] = clarifications[-8:]
+            if execution:
+                metadata["runtime_resume_invocation_id"] = execution.invocation_id
+            steps = [step.model_copy(deep=True) for step in plan.steps]
+            for step in steps:
+                if step.status == PlanStepStatus.NEEDS_INPUT:
+                    step.status = PlanStepStatus.IN_PROGRESS
+                    step.detail = "Updating quote options with the provided detail."
+            planning = await asyncio.to_thread(
+                store.update_plan,
+                plan.plan_id,
+                plan.revision,
+                status=PlanStatus.PLANNING,
+                steps=steps,
+                action_proposal=None,
+                metadata=metadata,
+            )
+            await asyncio.to_thread(
+                store.append_plan_action,
+                planning.plan_id,
+                "plan_resumed",
+                actor.email,
+                plan_revision=planning.revision,
+                draft_version=order.version,
+                payload={"input": clarification},
+            )
 
         conversation = await asyncio.to_thread(
             store.get_conversation,
             plan.draft_order_id,
+            thread_id=request.conversation_thread_id,
+            limit=8,
         )
         conversation_payload = redact_conversation_for_view(
             [turn.model_dump() for turn in conversation],
@@ -1791,13 +2289,18 @@ async def resume_agent_plan(
         )
         conversation_payload.append({"role": "user", "content": clarification})
         last_recommendation = await asyncio.to_thread(
-            store.get_latest_recommendation,
+            store.get_thread_recommendation,
             plan.draft_order_id,
+            request.conversation_thread_id,
         )
+        if last_recommendation:
+            last_recommendation = redact_recommendation_for_view(last_recommendation, effective_view)
         _, genie_conversation_id = await asyncio.to_thread(
             store.get_agent_snapshot,
             plan.draft_order_id,
             expected_revision=order.version,
+            thread_id=request.conversation_thread_id,
+            view_role=effective_view,
         )
         admin_settings = _current_admin_settings()
         planned = await agent_client.plan_quote(
@@ -1806,6 +2309,7 @@ async def resume_agent_plan(
             draft_order_id=plan.draft_order_id,
             draft_version=order.version,
             current_order_lines=order.line_items,
+            quote_state=_quote_lifecycle_state(order),
             conversation_history=conversation_payload,
             last_recommendation=last_recommendation,
             plan_id=plan.plan_id,
@@ -1824,10 +2328,7 @@ async def resume_agent_plan(
             planned,
             actor_email=actor.email,
         )
-        await asyncio.to_thread(
-            store.append_conversation_turns,
-            plan.draft_order_id,
-            [
+        turns = [
                 ConversationTurn(role="user", content=clarification),
                 ConversationTurn(
                     role="assistant",
@@ -1837,7 +2338,25 @@ async def resume_agent_plan(
                         or "Quote plan updated."
                     ),
                 ),
-            ],
+            ]
+        if execution:
+            saved = await asyncio.to_thread(
+                store.commit_agent_result,
+                plan.draft_order_id,
+                execution.invocation_id,
+                "plan",
+                updated.model_dump(mode="json"),
+                turns,
+                draft_version=order.version,
+                genie_conversation_id=_genie_conversation_reference(updated.model_dump(mode="json")) or None,
+                thread_id=request.conversation_thread_id,
+                author_email=actor.email, author_role=effective_view, author_name=actor.username,
+            )
+            return redact_quote_plan_for_view(saved["payload"], effective_view)
+        await asyncio.to_thread(
+            store.append_conversation_turns, plan.draft_order_id, turns,
+            thread_id=request.conversation_thread_id,
+            author_email=actor.email, author_role=effective_view, author_name=actor.username,
         )
         return _plan_payload(updated, effective_view)
     except DraftConflict as exc:
@@ -1861,7 +2380,7 @@ def select_agent_plan_scenario(
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(request.view_role)
-    plan, order = _load_plan(plan_id, actor)
+    plan, order = _load_plan(plan_id, actor, request.conversation_thread_id)
     try:
         _validate_plan_mutation(
             plan,
@@ -1919,7 +2438,7 @@ def cancel_agent_plan(
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(request.view_role)
-    plan, order = _load_plan(plan_id, actor)
+    plan, order = _load_plan(plan_id, actor, request.conversation_thread_id)
     if plan.status == PlanStatus.CANCELLED:
         return _plan_payload(plan, effective_view)
     try:
@@ -1957,7 +2476,8 @@ def confirm_agent_plan_apply(
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(request.view_role)
-    plan, order = _load_plan(plan_id, actor)
+    plan, order = _load_plan(plan_id, actor, request.conversation_thread_id)
+    sales.ensure_active_account(order.account_id)
     claims, confirmation_expired = _verify_confirmation(
         plan,
         request,
@@ -1983,7 +2503,7 @@ def confirm_agent_plan_apply(
             )
         return {
             "plan": _plan_payload(current_plan, effective_view),
-            "order": redact_line_items_for_view(result_order.model_dump(), effective_view),
+            "order": _order_payload(result_order, effective_view, actor.email),
         }
     if confirmation_expired:
         raise HTTPException(status_code=400, detail="Confirmation token has expired.")
@@ -2067,10 +2587,7 @@ def confirm_agent_plan_apply(
             )
             return {
                 "plan": _plan_payload(updated_plan, effective_view),
-                "order": redact_line_items_for_view(
-                    applied_order.model_dump(),
-                    effective_view,
-                ),
+                "order": _order_payload(applied_order, effective_view, actor.email),
             }
         _validate_plan_mutation(
             plan,
@@ -2130,7 +2647,7 @@ def confirm_agent_plan_apply(
         )
         return {
             "plan": _plan_payload(updated_plan, effective_view),
-            "order": redact_line_items_for_view(applied_order.model_dump(), effective_view),
+            "order": _order_payload(applied_order, effective_view, actor.email),
         }
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Stored plan recommendation not found") from exc
@@ -2150,7 +2667,8 @@ def confirm_agent_plan_pdf(
     _no_store(http_response)
     actor = _actor(http_request)
     effective_view = actor.authorize_view(request.view_role)
-    plan, order = _load_plan(plan_id, actor)
+    plan, order = _load_plan(plan_id, actor, request.conversation_thread_id)
+    sales.ensure_active_account(order.account_id)
     claims, confirmation_expired = _verify_confirmation(
         plan,
         request,
@@ -2182,10 +2700,7 @@ def confirm_agent_plan_pdf(
             raise _conflict(exc) from exc
         return {
             "plan": _plan_payload(current_plan, effective_view),
-            "order": redact_line_items_for_view(
-                result_order.model_dump(),
-                effective_view,
-            ),
+            "order": _order_payload(result_order, effective_view, actor.email),
         }
     try:
         if plan.status != PlanStatus.READY_FOR_PDF:
@@ -2229,7 +2744,7 @@ def confirm_agent_plan_pdf(
             )
             return {
                 "plan": _plan_payload(completed_plan, effective_view),
-                "order": redact_line_items_for_view(order.model_dump(), effective_view),
+                "order": _order_payload(order, effective_view, actor.email),
             }
         _validate_plan_mutation(
             plan,
@@ -2248,11 +2763,13 @@ def confirm_agent_plan_pdf(
             quote_id=str(payload["quote_id"]),
             order_id=prepared_order.draft_order_id,
             revision_number=prepared_order.revision_number,
-            account=lakebase.get_account(prepared_order.account_id),
+            account=_quote_pdf_account(payload, prepared_order),
             seller_email=actor.email,
             line_items=[line.model_dump() for line in prepared_order.line_items],
             generated_at=_quote_generated_at(payload),
             pdf_settings=_quote_pdf_settings(payload),
+            commercial_details=payload.get("quote_details"),
+            approval_evidence=payload.get("approval_evidence"),
         )
         if not pdf:
             raise RuntimeError("Quote PDF rendering returned no content.")
@@ -2278,7 +2795,7 @@ def confirm_agent_plan_pdf(
         )
         return {
             "plan": _plan_payload(completed_plan, effective_view),
-            "order": redact_line_items_for_view(completed_order.model_dump(), effective_view),
+            "order": _order_payload(completed_order, effective_view, actor.email),
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2297,7 +2814,10 @@ def recommendation_view(
     actor = _actor(http_request)
     view_role = actor.authorize_view(request.view_role)
     _owned_order(request.draft_order_id, actor)
-    latest = store.get_latest_recommendation(request.draft_order_id)
+    thread_id = _resolve_thread(
+        request.draft_order_id, request.conversation_thread_id, actor=actor, view_role=view_role,
+    )
+    latest = store.get_thread_recommendation(request.draft_order_id, thread_id)
     if not latest:
         return {}
     return redact_recommendation_for_view(latest, view_role)
@@ -2311,7 +2831,10 @@ async def followups(request: FollowupRequest, http_request: Request) -> Followup
     view_role = actor.authorize_view(request.view_role)
     order = _owned_order(request.draft_order_id, actor)
     account_id = _enforce_order_account(request.account_id, order.account_id)
-    stored_recommendation = store.get_latest_recommendation(request.draft_order_id)
+    thread_id = _resolve_thread(
+        order.draft_order_id, request.conversation_thread_id, actor=actor, view_role=view_role,
+    )
+    stored_recommendation = store.get_thread_recommendation(request.draft_order_id, thread_id)
     latest = (
         redact_recommendation_for_view(stored_recommendation, view_role)
         if stored_recommendation
@@ -2320,7 +2843,7 @@ async def followups(request: FollowupRequest, http_request: Request) -> Followup
     conversation = redact_conversation_for_view(
         [
             turn.model_dump()
-            for turn in store.get_conversation(request.draft_order_id)
+            for turn in store.get_conversation(request.draft_order_id, thread_id=thread_id, limit=8)
         ],
         view_role,
     )
@@ -2335,6 +2858,7 @@ async def followups(request: FollowupRequest, http_request: Request) -> Followup
             last_recommendation=latest,
             view_role=view_role,
             approval_threshold=_current_admin_settings().behavior.approval_threshold,
+            quote_state=_quote_lifecycle_state(order),
         )
     except Exception as exc:  # noqa: BLE001 - prompt chips are non-critical UI assistance
         logger.warning("Contextual prompt endpoint failed (%s).", type(exc).__name__)
@@ -2417,7 +2941,7 @@ def apply_recommendation(
     except DraftConflict as exc:
         raise _conflict(exc) from exc
     if repeated is not None:
-        repeated["order"] = redact_line_items_for_view(repeated["order"], view_role)
+        repeated["order"] = _order_payload(DraftOrder.model_validate(repeated["order"]), view_role, actor.email)
         return repeated
 
     candidate_lines = _recommendation_apply_lines(
@@ -2441,7 +2965,7 @@ def apply_recommendation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except DraftConflict as exc:
         raise _conflict(exc) from exc
-    result["order"] = redact_line_items_for_view(result["order"], view_role)
+    result["order"] = _order_payload(DraftOrder.model_validate(result["order"]), view_role, actor.email)
     return result
 
 
@@ -2496,7 +3020,7 @@ def add_line(request: AddLineRequest, http_request: Request) -> dict[str, object
         )
     except DraftConflict as exc:
         raise _conflict(exc) from exc
-    return redact_line_items_for_view(updated.model_dump(), view_role)
+    return _order_payload(updated, view_role, actor.email)
 
 
 @app.post("/api/quote/set-price")
@@ -2545,7 +3069,7 @@ def set_price(request: SetPriceRequest, http_request: Request) -> dict[str, obje
         )
     except DraftConflict as exc:
         raise _conflict(exc) from exc
-    return redact_line_items_for_view(updated.model_dump(), view_role)
+    return _order_payload(updated, view_role, actor.email)
 
 
 def _prepare_quote_payload(
@@ -2562,6 +3086,11 @@ def _prepare_quote_payload(
                 f"Draft version {expected_version} is stale; current version is {order.version}."
             ),
         )
+    # Capture policy and customer inputs before repricing. The commit compares
+    # both captures under its locks if either changes during PDF preparation.
+    admin_settings = _current_admin_settings()
+    account = sales.account_snapshot(order.account_id)
+    sales.ensure_active_account(order.account_id, account=account)
     try:
         canonical_lines = _rehydrate_catalog_lines(order.line_items, account_id=order.account_id)
     except ValueError as exc:
@@ -2571,27 +3100,21 @@ def _prepare_quote_payload(
             status_code=400,
             detail="Add at least one product before generating this quote.",
         )
-    approval_lines = [line for line in canonical_lines if line.approval_required]
-    if approval_lines:
-        first_reason = approval_lines[0].approval_reason.strip()
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                first_reason
-                if view_role == "manager" and first_reason
-                else "Pricing approval is required before this quote can be generated."
-            ),
-        )
     quote_total = round(sum((line.total_price or 0.0) for line in canonical_lines), 2)
-    admin_settings = _current_admin_settings()
     approval_threshold = admin_settings.behavior.approval_threshold
-    if quote_total > approval_threshold:
+    commercial_order = order.model_copy(update={"line_items": canonical_lines, "subtotal": quote_total, "grand_total": quote_total}, deep=True)
+    repo = sales.repository(store)
+    state = repo.state(order.draft_order_id)
+    approval = repo.approval(commercial_order, actor, state=state, account=account, threshold=approval_threshold)
+    if sales.required_role(commercial_order, approval_threshold) and approval["status"] != "approved":
+        line_reason = next((line.approval_reason.strip() for line in canonical_lines if line.approval_required and line.approval_reason.strip()), "")
+        message = (f"Regional VP approval is required for quotes above ${approval_threshold:,.0f}."
+                   if quote_total > approval_threshold else "Pricing approval is required before this quote can be generated.")
+        if view_role in {"manager", "vp"} and line_reason:
+            message = f"{line_reason} {message}"
         raise HTTPException(
             status_code=409,
-            detail=(
-                f"Regional VP approval is required for quotes above "
-                f"${approval_threshold:,.0f}."
-            ),
+            detail=message,
         )
     prepared_order = order.model_copy(
         update={
@@ -2608,12 +3131,21 @@ def _prepare_quote_payload(
         seller_id=actor.email,
         environment=settings.environment,
         line_items=[line.model_dump() for line in prepared_order.line_items],
-        account=lakebase.get_account(prepared_order.account_id),
+        account=account,
         approval_threshold=approval_threshold,
     )
     # Freeze the document design with the immutable quote payload so viewing a
     # previously generated quote does not silently restyle it after an admin edit.
     payload["pdf_settings"] = admin_settings.pdf.model_dump(mode="json")
+    payload["commercial_snapshot"] = sales.commercial_snapshot(commercial_order, state.get("quote_details", {}), account)
+    payload["account_snapshot"] = account
+    payload["quote_details"] = sales.QuoteDetails.model_validate(state.get("quote_details", {})).model_dump()
+    payload["approval_evidence"] = approval
+    payload["approval_policy"] = admin_settings.behavior.model_dump(mode="json")
+    if payload["quote_details"].get("quote_name"):
+        payload["quote_name"] = payload["quote_details"]["quote_name"]
+    if approval["status"] == "approved":
+        payload["quote_document"]["pricing_controls"]["approval_status"] = "approved"
     return prepared_order, payload
 
 
@@ -2647,6 +3179,25 @@ def _quote_pdf_settings(payload: dict[str, object]) -> QuotePdfSettings:
         return QuotePdfSettings.model_validate(snapshot)
     # Compatibility for quotes generated before PDF settings were persisted.
     return _current_admin_settings().pdf
+
+
+def _quote_pdf_account(payload: dict[str, object], order: DraftOrder) -> dict[str, object]:
+    snapshot = payload.get("account_snapshot")
+    if isinstance(snapshot, dict):
+        return snapshot
+    commercial = payload.get("commercial_snapshot")
+    if isinstance(commercial, dict) and isinstance(commercial.get("account"), dict):
+        return commercial["account"]
+    document = payload.get("quote_document")
+    if not isinstance(document, dict):
+        document = next((value for key, value in payload.items()
+                         if key.endswith("_quote_draft") and isinstance(value, dict)), {})
+    header = document.get("quote_header", {})
+    # Legacy generated quotes froze these customer fields in their document
+    # header. Never introduce today's account contacts into that old document.
+    return {"account_id": header.get("account_id", order.account_id),
+            "name": header.get("customer_name", "Customer"),
+            "segment": header.get("market_segment", ""), "region": header.get("region", "")}
 
 
 def _quote_pdf_response(
@@ -2696,7 +3247,7 @@ def generate_quote_pdf(
     actor = _actor(http_request)
     effective_view = actor.authorize_view(view_role)
     order, payload = _prepare_quote_payload(draft_order_id, actor, effective_view)
-    account = lakebase.get_account(order.account_id)
+    account = _quote_pdf_account(payload, order)
     pdf = build_quote_pdf(
         quote_id=str(payload["quote_id"]),
         order_id=order.draft_order_id,
@@ -2706,6 +3257,8 @@ def generate_quote_pdf(
         line_items=[line.model_dump() for line in order.line_items],
         generated_at=_quote_generated_at(payload),
         pdf_settings=_quote_pdf_settings(payload),
+        commercial_details=payload.get("quote_details"),
+        approval_evidence=payload.get("approval_evidence"),
     )
     if not pdf:
         raise RuntimeError("Quote PDF rendering returned no content.")
@@ -2751,11 +3304,13 @@ def get_quote_pdf(
         quote_id=order.quote_id,
         order_id=order.draft_order_id,
         revision_number=order.revision_number,
-        account=lakebase.get_account(order.account_id),
+        account=_quote_pdf_account(payload, order),
         seller_email=order.owner_email or actor.email,
-        line_items=[line.model_dump() for line in order.line_items],
+        line_items=payload.get("commercial_snapshot", {}).get("line_items", [line.model_dump() for line in order.line_items]),
         generated_at=_quote_generated_at(payload),
         pdf_settings=_quote_pdf_settings(payload),
+        commercial_details=payload.get("quote_details"),
+        approval_evidence=payload.get("approval_evidence"),
     )
     return _quote_pdf_response(
         pdf,
@@ -2779,7 +3334,7 @@ def save_draft(
     _owned_order(draft_order_id, actor)
     try:
         saved = store.mark_saved(draft_order_id)
-        return redact_line_items_for_view(saved.model_dump(), effective_view)
+        return _order_payload(saved, effective_view, actor.email)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Draft order not found") from exc
     except DraftConflict as exc:
@@ -2791,13 +3346,31 @@ def history(
     http_request: Request,
     account_id: str = "",
     view_role: str = "seller",
+    q: str = "",
+    status: str = "",
+    approval_status: str = "",
 ) -> dict[str, object]:
     """Unified history: one row per cart (saved or quoted), newest first."""
     actor = _actor(http_request)
     actor.authorize_view(view_role)
     acct = account_id or settings.default_account_id
     owner_email = None if actor.can_manage else actor.email
-    return {"items": store.list_history(acct, owner_email=owner_email)}
+    items = []
+    for row in store.list_history(acct, owner_email=owner_email):
+        order = sales.repository(store).enrich(store.get(row["draft_order_id"]), actor, view_role=view_role)
+        row.update(quote_details=order.quote_details, approval=order.approval,
+                   customer_status=order.customer_status, po_reference=order.po_reference,
+                   customer_status_at=order.customer_status_at, quote_name=order.quote_details.get("quote_name", ""))
+        business_status = order.customer_status if order.customer_status != "not_sent" else order.status
+        row["business_status"] = business_status
+        if status and status not in {order.status, business_status}:
+            continue
+        if approval_status and order.approval["status"] != approval_status:
+            continue
+        if q and q.casefold() not in " ".join(str(value) for value in [row.get("quote_id", ""), *order.quote_details.values()]).casefold():
+            continue
+        items.append(row)
+    return {"items": items}
 
 
 @app.delete("/api/draft-orders/{draft_order_id}")
@@ -2817,80 +3390,119 @@ def delete_draft_order(draft_order_id: str, http_request: Request) -> dict[str, 
 def _conversation_history_for_request(request: SellerQueryRequest) -> list[ConversationTurn]:
     if request.draft_order_id:
         try:
-            stored_history = store.get_conversation(request.draft_order_id)
-            if stored_history:
-                return stored_history
+            thread_id = _resolve_thread(request.draft_order_id, request.conversation_thread_id)
+            stored = store.get_conversation(request.draft_order_id, thread_id=thread_id, limit=8)
         except KeyError:
-            pass
+            return []
+        projected = redact_conversation_for_view(
+            [turn.model_dump() for turn in stored], request.view_role,
+        )
+        # An empty persisted thread is genuinely empty. Client history never
+        # supplies another thread's context when server-owned history is absent.
+        return [ConversationTurn.model_validate(turn) for turn in projected][-8:]
     history = [turn for turn in request.conversation_history if turn.content.strip()]
     if history and history[-1].role == "user" and history[-1].content.strip() == request.query.strip():
         history = history[:-1]
-    return history[-8:]
+    projected = redact_conversation_for_view(
+        [turn.model_dump() for turn in history[-8:]], request.view_role,
+    )
+    return [ConversationTurn.model_validate(turn) for turn in projected]
 
 
 def _last_recommendation_for_request(request: SellerQueryRequest) -> dict[str, object]:
     if request.draft_order_id:
         try:
-            stored_recommendation = store.get_latest_recommendation(request.draft_order_id)
-            if stored_recommendation:
-                return stored_recommendation
+            thread_id = _resolve_thread(request.draft_order_id, request.conversation_thread_id)
+            recommendation = store.get_thread_recommendation(request.draft_order_id, thread_id)
+            return redact_recommendation_for_view(recommendation, request.view_role) if recommendation else {}
         except KeyError:
-            pass
-    return request.recommendation_context
+            return {}
+    return redact_recommendation_for_view(request.recommendation_context, request.view_role)
 
 
 def _remember_turn(
     request: SellerQueryRequest,
     recommendation: CartRecommendation,
     draft_version: int | None = None,
+    *,
+    actor: ActorContext | None = None,
 ) -> dict[str, object]:
     payload = recommendation.model_dump(mode="json")
     if not request.draft_order_id:
         return payload
+    execution = current_execution()
+    turns = [
+        ConversationTurn(role="user", content=request.query),
+        ConversationTurn(role="assistant", content=_summarize_recommendation_for_memory(payload)),
+    ]
+    if execution is not None:
+        saved = store.commit_agent_result(
+            request.draft_order_id, execution.invocation_id, "recommendation", payload, turns,
+            draft_version=draft_version,
+            genie_conversation_id=_genie_conversation_reference(payload) or None,
+            **_conversation_write_kwargs(request, actor),
+        )
+        return saved["payload"]
     try:
         store.append_conversation_turns(
-            request.draft_order_id,
-            [
-                ConversationTurn(role="user", content=request.query),
-                ConversationTurn(role="assistant", content=_summarize_recommendation_for_memory(payload)),
-            ],
+            request.draft_order_id, turns, **_conversation_write_kwargs(request, actor),
         )
         stored = store.set_latest_recommendation(
-            request.draft_order_id,
-            payload,
-            draft_version=draft_version,
+            request.draft_order_id, payload, draft_version=draft_version,
+            thread_id=request.conversation_thread_id,
         )
-        _remember_genie_conversation_id(request.draft_order_id, payload)
+        _remember_genie_conversation_id(request, payload)
         return stored
     except KeyError:
         return payload
 
 
-def _remember_conversation_answer(request: SellerQueryRequest, payload: dict[str, object]) -> None:
+def _remember_conversation_answer(
+    request: SellerQueryRequest, payload: dict[str, object], *, actor: ActorContext | None = None,
+) -> dict[str, object]:
     if not request.draft_order_id:
-        return
-    _remember_genie_conversation_id(request.draft_order_id, payload)
+        return payload
     answer = str(payload.get("answer") or "").strip()
     if not answer:
-        return
+        return payload
+    execution = current_execution()
+    turns = [
+        ConversationTurn(role="user", content=request.query),
+        ConversationTurn(role="assistant", content=answer),
+    ]
+    if execution is not None:
+        saved = store.commit_agent_result(
+            request.draft_order_id, execution.invocation_id, "conversation", payload, turns,
+            genie_conversation_id=_genie_conversation_reference(payload) or None,
+            **_conversation_write_kwargs(request, actor),
+        )
+        return saved["payload"]
+    _remember_genie_conversation_id(request, payload)
     try:
         store.append_conversation_turns(
-            request.draft_order_id,
-            [
-                ConversationTurn(role="user", content=request.query),
-                ConversationTurn(role="assistant", content=answer),
-            ],
+            request.draft_order_id, turns, **_conversation_write_kwargs(request, actor),
         )
     except KeyError:
-        return
+        pass
+    return payload
 
 
 def _remember_genie_conversation_id(
-    draft_order_id: str,
-    payload: dict[str, object],
+    request: SellerQueryRequest, payload: dict[str, object],
 ) -> None:
-    """Persist only source-typed IDs returned by the trusted tool boundary."""
+    """Persist only trusted retrieval IDs in the captured thread/view scope."""
+    conversation_reference = _genie_conversation_reference(payload)
+    if conversation_reference and request.draft_order_id:
+        try:
+            store.set_genie_conversation_id(
+                request.draft_order_id, conversation_reference,
+                thread_id=request.conversation_thread_id, view_role=request.view_role,
+            )
+        except KeyError:
+            pass
 
+
+def _genie_conversation_reference(payload: dict[str, object]) -> str:
     candidates: list[tuple[object, object]] = []
     evidence = payload.get("evidence")
     if isinstance(evidence, list):
@@ -2923,12 +3535,7 @@ def _remember_genie_conversation_id(
         ),
         "",
     )
-    if not conversation_reference:
-        return
-    try:
-        store.set_genie_conversation_id(draft_order_id, conversation_reference)
-    except KeyError:
-        return
+    return conversation_reference
 
 
 def _summarize_recommendation_for_memory(recommendation: dict[str, object]) -> str:
@@ -2950,3 +3557,7 @@ def _signal_status(signals: object, label: str) -> str:
         if isinstance(signal, dict) and signal.get("label") == label:
             return str(signal.get("status") or "Checked")
     return "Checked"
+
+
+sales.install_routes(app, actor_for=_actor, owned_order=_owned_order, order_payload=_order_payload,
+                     canonicalize_lines=_rehydrate_catalog_lines)

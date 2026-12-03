@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html import escape
 from io import BytesIO
 from typing import Any, Iterable, Mapping
@@ -47,6 +47,8 @@ def build_quote_pdf(
     line_items: Iterable[Mapping[str, Any]],
     generated_at: datetime | None = None,
     pdf_settings: QuotePdfSettings | Mapping[str, Any] | None = None,
+    commercial_details: Mapping[str, Any] | None = None,
+    approval_evidence: Mapping[str, Any] | None = None,
 ) -> bytes:
     """Render a customer-ready quote with repeating headers for long line lists."""
 
@@ -54,6 +56,13 @@ def build_quote_pdf(
         pdf_settings = QuotePdfSettings.model_validate(pdf_settings or {})
     generated = generated_at or datetime.now(UTC)
     account = account or {}
+    commercial_details = commercial_details or {}
+    approval_evidence = approval_evidence or {}
+    valid_through = (
+        date.fromisoformat(str(commercial_details["valid_until"]))
+        if commercial_details.get("valid_until")
+        else generated.date() + timedelta(days=pdf_settings.validity_days)
+    )
     lines = [dict(line) for line in line_items]
     compact = pdf_settings.layout == "compact"
     accent = colors.HexColor(pdf_settings.accent_color)
@@ -163,7 +172,7 @@ def build_quote_pdf(
              Paragraph(f"{_text(account.get('segment'), 'Standard').title()} · {_text(account.get('region'), 'Region')}", small)],
             [Paragraph("PREPARED BY", label), Paragraph(_text(seller_email, "Sales team"), body),
              Paragraph(
-                 f"Valid through {(generated + timedelta(days=pdf_settings.validity_days)):%b %d, %Y}",
+                 f"Valid through {valid_through:%b %d, %Y}",
                  small,
              )],
         ]],
@@ -180,6 +189,31 @@ def build_quote_pdf(
         ("BOTTOMPADDING", (0, 0), (-1, -1), 6 if compact else 8),
     ]))
     story.extend([customer, Spacer(1, (0.15 if compact else 0.23) * inch)])
+
+    detail_labels = (
+        ("quote_name", "Quote"), ("project_reference", "Project reference"),
+        ("customer_reference", "Customer reference"), ("contact_name", "Contact"),
+        ("contact_email", "Email"), ("contact_phone", "Phone"),
+        ("bill_to", "Bill to"), ("ship_to", "Ship to"),
+        ("valid_until", "Valid until"), ("requested_delivery", "Requested delivery"),
+        ("payment_terms", "Payment terms"), ("notes", "Notes"),
+    )
+    details = dict(commercial_details)
+    for target, source in (("contact_name", "primary_contact_name"), ("contact_email", "primary_contact_email"),
+                           ("contact_phone", "primary_contact_phone"), ("bill_to", "billing_address"), ("ship_to", "shipping_address")):
+        if not details.get(target):
+            details[target] = account.get(source, "")
+    for key, caption in detail_labels:
+        if details.get(key):
+            story.append(Paragraph(f"<b>{caption}:</b> {_text(details[key]).replace(chr(10), '<br/>')}", small))
+    if approval_evidence.get("status") == "approved":
+        story.append(Paragraph(
+            f"<b>Commercial approval:</b> {_text(approval_evidence.get('decision_role')).upper()} · "
+            f"{_text(approval_evidence.get('decided_by'))} · {_text(approval_evidence.get('decided_at'))} "
+            f"· Reference {_text(approval_evidence.get('request_id'))}", small,
+        ))
+    if any(details.values()) or approval_evidence.get("status") == "approved":
+        story.append(Spacer(1, 0.14 * inch))
 
     header_row: list[Any] = [
         Paragraph("PRODUCT", label),

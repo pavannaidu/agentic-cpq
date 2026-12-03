@@ -98,6 +98,53 @@ describe("AccountCombobox", () => {
     expect(trigger).toBeDisabled();
   });
 
+  it("allows remote account search and selection while account management is disabled", async () => {
+    const onCreateAccount = vi.fn();
+    const onEditAccount = vi.fn();
+    mocks.accounts.mockResolvedValue({ results: [ACCOUNTS[1]] });
+    const onAccountChange = renderCombobox(vi.fn(), {
+      managementDisabled: true,
+      onCreateAccount,
+      onEditAccount,
+    });
+
+    await openAndSearch("orthodontics");
+    await advanceSearch();
+    expect(mocks.accounts).toHaveBeenCalledOnce();
+    const create = screen.getByRole("button", { name: "New account" });
+    const details = screen.getByRole("button", { name: "Account details" });
+    expect(create).toBeDisabled();
+    expect(details).toBeDisabled();
+    fireEvent.click(create);
+    fireEvent.click(details);
+    expect(onCreateAccount).not.toHaveBeenCalled();
+    expect(onEditAccount).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("option", { name: /Lakeside Orthodontics/ }));
+    expect(onAccountChange).toHaveBeenCalledExactlyOnceWith("acct-lake");
+  });
+
+  it("blocks an already open account picker when a mutation begins", () => {
+    const onAccountChange = vi.fn();
+    const onCreateAccount = vi.fn();
+    const onEditAccount = vi.fn();
+    const props = { accounts: ACCOUNTS, accountId: "acct-river", onAccountChange, onCreateAccount, onEditAccount };
+    const view = render(<AccountCombobox {...props} />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Select quote account" }));
+
+    view.rerender(<AccountCombobox {...props} busy />);
+
+    expect(screen.getByPlaceholderText("Search accounts…")).toBeDisabled();
+    const lake = screen.getByRole("option", { name: /Lakeside Orthodontics/ });
+    expect(lake).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(lake);
+    fireEvent.click(screen.getByRole("button", { name: "New account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Account details" }));
+    expect(onAccountChange).not.toHaveBeenCalled();
+    expect(onCreateAccount).not.toHaveBeenCalled();
+    expect(onEditAccount).not.toHaveBeenCalled();
+  });
+
   it("debounces semantic account search and preserves ranked hits that do not contain the query", async () => {
     const semanticHit: Account = {
       account_id: "acct-smile",

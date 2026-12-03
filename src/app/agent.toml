@@ -1,0 +1,18 @@
+schema_version = 1
+
+[agent]
+framework = "openai"
+server = "agentbricks"
+deployment_name = "cpq"
+
+# Existing quote History remains in the CPQ Lakebase database. This store holds
+# new SDK conversation transcripts, separated by authenticated user/draft/view.
+[session_store]
+name = "agentic-cpq-sessions"
+
+[tracing]
+experiment_name = "/Shared/agentbricks_traces/agentic-cpq"
+
+# Genie Agent Mode is a code-defined tool in server/genie.py. It retrieves both
+# governed tables and cited documents; the native genie-agent Chat-mode binding
+# is intentionally not substituted for that mixed retrieval path.

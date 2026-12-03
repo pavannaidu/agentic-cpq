@@ -20,14 +20,17 @@ import {
   Separator,
 } from "@databricks/appkit-ui/react";
 import { Check, FileSearch, RefreshCw, TriangleAlert } from "lucide-react";
-import { computeQuoteDiff, currency, lineTotal } from "../domain";
+import { computeQuoteDiff, currency, lineTotal, QUOTE_APPROVAL_THRESHOLD } from "../domain";
 import type { DraftLineItem, Evidence, Recommendation, ViewRole } from "../types";
 
 interface RecommendationCardProps {
   recommendation: Recommendation;
+  displayTitle?: string;
   currentLines: DraftLineItem[];
   currentDraftVersion?: number;
   role: ViewRole;
+  approvalThreshold?: number;
+  requiresApproval?: boolean;
   applied?: boolean;
   authoritativeApplied?: boolean;
   busy?: boolean;
@@ -43,9 +46,12 @@ interface RecommendationCardProps {
 
 export function RecommendationCard({
   recommendation,
+  displayTitle,
   currentLines,
   currentDraftVersion,
   role,
+  approvalThreshold = QUOTE_APPROVAL_THRESHOLD,
+  requiresApproval,
   applied,
   authoritativeApplied,
   busy,
@@ -59,7 +65,19 @@ export function RecommendationCard({
   evidence,
 }: RecommendationCardProps) {
   const mode = recommendation.apply_mode === "replace" ? "replace" : "add";
-  const diff = computeQuoteDiff(currentLines, recommendation.items ?? [], mode);
+  const title = displayTitle?.trim() || recommendation.summary || "Proposed changes";
+  const normalizeText = (value: string) => value.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+  const seenTexts = new Set([normalizeText(title)]);
+  const narrative = [displayTitle?.trim() ? recommendation.summary : "", recommendation.bundle_rationale]
+    .filter((text): text is string => Boolean(text?.trim()))
+    .filter((text) => {
+      const normalized = normalizeText(text);
+      if (seenTexts.has(normalized)) return false;
+      seenTexts.add(normalized);
+      return true;
+    });
+  const diff = computeQuoteDiff(currentLines, recommendation.items ?? [], mode, approvalThreshold);
+  const proposedApproval = Boolean(requiresApproval || diff.proposedApproval);
   const changes = diff.added.length + diff.removed.length + diff.changed.length;
   const appliedAndCurrent = Boolean(authoritativeApplied || (applied && changes === 0));
   const appliedTotal = authoritativeApplied ? diff.currentTotal : diff.proposedTotal;
@@ -72,7 +90,7 @@ export function RecommendationCard({
     ),
   );
   const applyReady = Boolean(recommendation.recommendation_id?.trim()) && recommendation.revision != null;
-  const approvalLabel = diff.proposedApproval
+  const approvalLabel = proposedApproval
     ? diff.currentApproval ? "Still required" : "Becomes required"
     : diff.currentApproval ? "Cleared" : "Clear";
 
@@ -98,10 +116,10 @@ export function RecommendationCard({
   return (
     <Card className="recommendation-card">
       <CardHeader>
-        <CardTitle><h3>{recommendation.summary || "Proposed changes"}</h3></CardTitle>
+        <CardTitle><h3>{title}</h3></CardTitle>
       </CardHeader>
       <CardContent>
-        {recommendation.bundle_rationale && <p className="recommendation-rationale">{recommendation.bundle_rationale}</p>}
+        {narrative.map((text) => <p className="recommendation-rationale" key={text}>{text}</p>)}
 
         {appliedAndCurrent ? (
           <div className="recommendation-applied-state" role="status">
@@ -110,7 +128,7 @@ export function RecommendationCard({
           </div>
         ) : <><div className="recommendation-summary" aria-label="Recommendation impact">
           <SummaryField
-            label="Quote total"
+            label="Proposed total"
             value={currency.format(diff.proposedTotal)}
             detail={formatDelta(diff.delta)}
           />
@@ -122,8 +140,8 @@ export function RecommendationCard({
           <SummaryField
             label="Approval"
             value={approvalLabel}
-            detail={diff.proposedApproval ? "Required before PDF" : "No hold"}
-            tone={diff.proposedApproval ? "warning" : "neutral"}
+            detail={proposedApproval ? "Required before PDF" : "No hold"}
+            tone={proposedApproval ? "warning" : "neutral"}
           />
         </div>
 
@@ -152,7 +170,7 @@ export function RecommendationCard({
               <div className="proposal-price">
                 <strong>{currency.format(lineTotal(item))}</strong>
                 {item.approval_required && <Badge className="status-warning" variant="outline">Approval</Badge>}
-                {role === "manager" && item.gross_margin_pct != null && <span>{Number(item.gross_margin_pct).toFixed(1)}% margin</span>}
+                {role !== "seller" && item.gross_margin_pct != null && <span>{Number(item.gross_margin_pct).toFixed(1)}% margin</span>}
               </div>
             </div>
           ))}

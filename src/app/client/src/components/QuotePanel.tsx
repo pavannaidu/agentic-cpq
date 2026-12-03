@@ -44,6 +44,7 @@ import {
   FileDown,
   Minus,
   Plus,
+  Settings2,
   Save,
   Search,
   ShoppingCart,
@@ -52,8 +53,10 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { quotePdfUrl } from "../api";
-import { currency, groupQuoteLines, lineKey, lineTotal, QUOTE_APPROVAL_THRESHOLD } from "../domain";
+import { currency, groupQuoteLines, lineKey, lineTotal, pricingApprovalReason, QUOTE_APPROVAL_THRESHOLD } from "../domain";
 import type { Account, DraftLineItem, DraftOrder, SourceFreshness, ViewRole } from "../types";
+import { ApprovalPanel } from "./ApprovalPanel";
+import { QuoteOutcomePanel } from "./QuoteOutcomePanel";
 
 interface QuotePanelProps {
   account: Account | null;
@@ -63,6 +66,7 @@ interface QuotePanelProps {
   approvalThreshold?: number;
   canEditNetPrice?: boolean;
   busy?: boolean;
+  agentBusy?: boolean;
   loading?: boolean;
   dirty?: boolean;
   onOpenProducts: () => void;
@@ -72,6 +76,8 @@ interface QuotePanelProps {
   onSave: () => Promise<void>;
   onSend: () => Promise<void>;
   onCreateRevision: () => Promise<void>;
+  onOpenDetails?: () => void;
+  onSalesChanged?: (draft: DraftOrder) => void;
 }
 
 const QUOTE_PAGE_SIZE = 50;
@@ -84,6 +90,7 @@ export function QuotePanel({
   approvalThreshold = QUOTE_APPROVAL_THRESHOLD,
   canEditNetPrice = true,
   busy,
+  agentBusy,
   loading,
   dirty,
   onOpenProducts,
@@ -93,6 +100,8 @@ export function QuotePanel({
   onSave,
   onSend,
   onCreateRevision,
+  onOpenDetails,
+  onSalesChanged,
 }: QuotePanelProps) {
   const [lineFilter, setLineFilter] = useState("");
   const [approvalsOnly, setApprovalsOnly] = useState(false);
@@ -103,15 +112,16 @@ export function QuotePanel({
   const protectCount = lines.filter((line) => line.is_addon).length;
   const approvalCount = lines.filter((line) => line.approval_required).length;
   const thresholdApproval = Number(draft?.grand_total ?? 0) > approvalThreshold;
-  const approvalRequired = approvalCount > 0 || thresholdApproval;
+  const approvalSatisfied = draft?.approval?.status === "approved";
+  const approvalRequired = (approvalCount > 0 || thresholdApproval) && !approvalSatisfied;
   const approvalValue = approvalRequired
     ? `${approvalCount + (thresholdApproval ? 1 : 0)} required`
-    : "Clear";
+    : approvalSatisfied ? "Approved" : "Clear";
   const approvalDetail = thresholdApproval
     ? `Quote total above ${currency.format(approvalThreshold)}`
     : approvalCount
       ? "Resolve before sending"
-      : "No pricing hold";
+      : approvalSatisfied ? "Approval recorded for this quote" : "No pricing hold";
   const sourceNote = freshness[0]?.detail || "Catalog and account pricing";
   const quoteSent = draft?.status === "quote-created";
   const revisionNumber = draft?.revision_number ?? 1;
@@ -123,7 +133,9 @@ export function QuotePanel({
   );
   const customerSavings = Math.max(0, listValue - Number(draft?.grand_total ?? 0));
   const savingsRate = listValue > 0 ? (customerSavings / listValue) * 100 : 0;
-  const showCommercialSummary = customerSavings > 0 || approvalRequired;
+  const showStructuredApproval = Boolean(onSalesChanged && !quoteSent && draft?.approval && draft.approval.status !== "not_required");
+  const showApprovalMetric = approvalRequired && !showStructuredApproval;
+  const showCommercialSummary = customerSavings > 0 || showApprovalMetric;
   const visibleGroups = useMemo(() => {
     const query = lineFilter.trim().toLocaleLowerCase();
     return groups.filter(({ parent, children }) => {
@@ -157,15 +169,16 @@ export function QuotePanel({
         <div className="quote-heading">
           <div className="quote-heading-copy">
             <p className="eyebrow">
-              Quote
+              Quote{draft?.quote_details?.quote_name && account?.name ? ` · ${account.name}` : ""}
             </p>
             <div className="quote-title-row">
-              <h2 id="quote-title" tabIndex={-1}>{account?.name || "Quote workspace"}</h2>
+              <h2 id="quote-title" tabIndex={-1}>{draft?.quote_details?.quote_name || account?.name || "Quote workspace"}</h2>
               {draft && (
                 <Badge variant={quoteSent ? "secondary" : "outline"} className="quote-status-badge">
                   {quoteStatus(draft.status)}
                 </Badge>
               )}
+              {onOpenDetails && <Button type="button" variant="ghost" size="icon-sm" aria-label="Quote details" disabled={busy || loading || !draft} onClick={onOpenDetails}><Settings2 aria-hidden="true" /></Button>}
             </div>
             {!quoteSent && revisionNumber > 1 && sourceQuoteId && (
               <p className="quote-lineage">Based on quote {sourceQuoteId}</p>
@@ -184,6 +197,8 @@ export function QuotePanel({
         ) : (
           <>
             <div className="quote-overview">
+              {draft && onSalesChanged && !quoteSent && draft.approval && <ApprovalPanel draft={draft} role={role} onChanged={onSalesChanged} disabled={busy || agentBusy} />}
+              {draft && onSalesChanged && quoteSent && <QuoteOutcomePanel draft={draft} role={role} onChanged={onSalesChanged} disabled={busy || agentBusy} />}
               {showCommercialSummary && (
                 <section className="quote-facts" aria-label="Quote summary">
                   {customerSavings > 0 && (
@@ -201,7 +216,7 @@ export function QuotePanel({
                       />
                     </>
                   )}
-                  {approvalRequired && (
+                  {showApprovalMetric && (
                     <Metric
                       label="Approval"
                       value={approvalValue}
@@ -218,10 +233,36 @@ export function QuotePanel({
             </div>
 
             <section className="quote-lines-section" aria-labelledby="quote-lines-title">
-              <div className="section-heading">
+              <div className="section-heading quote-lines-heading">
                 <div>
                   <h3 id="quote-lines-title">Products ({groups.length})</h3>
                 </div>
+                {groups.length > 0 && (
+                  <div className="quote-lines-toolbar" role="search">
+                    <InputGroup className="quote-line-search">
+                      <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
+                      <InputGroupInput
+                        aria-label="Filter quote lines"
+                        placeholder="Filter products or SKUs…"
+                        value={lineFilter}
+                        onChange={(event) => setLineFilter(event.target.value)}
+                      />
+                    </InputGroup>
+                    {visibleGroups.length !== groups.length && (
+                      <span className="quote-result-count" role="status">{visibleGroups.length} of {groups.length}</span>
+                    )}
+                    {approvalCount > 0 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-pressed={approvalsOnly}
+                        onClick={() => setApprovalsOnly((current) => !current)}
+                      >
+                        {!approvalSatisfied && <TriangleAlert aria-hidden="true" />} Pricing flags {approvalCount}
+                      </Button>
+                    )}
+                  </div>
+                )}
                 {groups.length > 0 && (
                   <Button variant="outline" onClick={onOpenProducts} disabled={busy || !draft || locked}>
                     <Plus aria-hidden="true" /> Add product
@@ -244,30 +285,6 @@ export function QuotePanel({
                 </Empty>
               ) : (
                 <>
-                  <div className="quote-lines-toolbar" role="search">
-                    <InputGroup className="quote-line-search">
-                      <InputGroupAddon><Search aria-hidden="true" /></InputGroupAddon>
-                      <InputGroupInput
-                        aria-label="Filter quote lines"
-                        placeholder="Filter products or SKUs…"
-                        value={lineFilter}
-                        onChange={(event) => setLineFilter(event.target.value)}
-                      />
-                    </InputGroup>
-                    {visibleGroups.length !== groups.length && (
-                      <span className="quote-result-count" role="status">{visibleGroups.length} of {groups.length}</span>
-                    )}
-                    {approvalCount > 0 && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        aria-pressed={approvalsOnly}
-                        onClick={() => setApprovalsOnly((current) => !current)}
-                      >
-                        <TriangleAlert aria-hidden="true" /> Approvals {approvalCount}
-                      </Button>
-                    )}
-                  </div>
                   {visibleGroups.length === 0 ? (
                     <Empty className="quote-filter-empty">
                       <EmptyHeader>
@@ -299,8 +316,10 @@ export function QuotePanel({
                           {categoryGroups.length > 1 && (
                             <TableRow className="quote-category-row">
                               <TableCell colSpan={7}>
-                                <span><strong>{category.label}</strong><small>{category.groups.length} item{category.groups.length === 1 ? "" : "s"}</small></span>
-                                <span><small>{pageCount > 1 ? "Page subtotal" : "Subtotal"}</small><strong>{currency.format(category.subtotal)}</strong></span>
+                                <div className="quote-category-content">
+                                  <span><strong>{category.label}</strong><small>{category.groups.length} item{category.groups.length === 1 ? "" : "s"}</small></span>
+                                  <span><small>{pageCount > 1 ? "Page subtotal" : "Subtotal"}</small><strong>{currency.format(category.subtotal)}</strong></span>
+                                </div>
                               </TableCell>
                             </TableRow>
                           )}
@@ -311,6 +330,7 @@ export function QuotePanel({
                               children={children}
                               role={role}
                               canEditNetPrice={canEditNetPrice}
+                              approvalSatisfied={approvalSatisfied}
                               busy={busy || locked}
                               onQuantity={onQuantity}
                               onSetPrice={onSetPrice}
@@ -361,7 +381,7 @@ export function QuotePanel({
       <footer className={`quote-action-bar${approvalRequired && !quoteSent ? " has-action-alert" : ""}`}>
         {approvalRequired && !quoteSent && (
           <p className="quote-action-alert" role="status">
-            <TriangleAlert aria-hidden="true" /> Approval required before generating a PDF.
+            <TriangleAlert aria-hidden="true" /> Approval required before finalizing this quote.
           </p>
         )}
         <div className={`quote-action-buttons${quoteSent ? " generated-quote-actions" : ""}`}>
@@ -381,7 +401,7 @@ export function QuotePanel({
                   <Download aria-hidden="true" /> Download PDF
                 </a>
               </Button>
-              <Button size="sm" onClick={() => void onCreateRevision()} disabled={busy || !draft}>
+              <Button size="sm" onClick={() => void onCreateRevision()} disabled={busy || agentBusy || !draft}>
                 <CopyPlus aria-hidden="true" /> Create new version
               </Button>
             </>
@@ -393,15 +413,15 @@ export function QuotePanel({
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span
-                    tabIndex={approvalRequired ? 0 : undefined}
-                    aria-label={approvalRequired ? "Generate quote PDF unavailable: clear quote approvals first." : undefined}
+                    tabIndex={approvalRequired || agentBusy ? 0 : undefined}
+                    aria-label={approvalRequired ? "Finalize quote unavailable: clear quote approvals first." : agentBusy ? "Finalize quote unavailable: wait for Genie to finish." : undefined}
                   >
-                    <Button onClick={() => void onSend()} disabled={busy || !draft || lines.length === 0 || approvalRequired}>
-                      <FileDown aria-hidden="true" /> Generate PDF
+                    <Button onClick={() => void onSend()} disabled={busy || agentBusy || !draft || lines.length === 0 || approvalRequired}>
+                      <FileDown aria-hidden="true" /> Finalize &amp; download
                     </Button>
                   </span>
                 </TooltipTrigger>
-                {approvalRequired && <TooltipContent>Clear quote approvals before generating the PDF.</TooltipContent>}
+                <TooltipContent>{approvalRequired ? "Clear quote approvals before finalizing the quote." : agentBusy ? "Wait for Genie to finish before finalizing the quote." : "Downloads the final PDF and locks this quote. Use Create new version for later edits."}</TooltipContent>
               </Tooltip>
             </>
           )}
@@ -416,17 +436,19 @@ interface QuoteLineGroupProps {
   children: DraftLineItem[];
   role: ViewRole;
   canEditNetPrice: boolean;
+  approvalSatisfied: boolean;
   busy?: boolean;
   onQuantity: (line: DraftLineItem, quantity: number) => Promise<void>;
   onSetPrice: (line: DraftLineItem, unitPrice: number) => Promise<void>;
   onRemove: (line: DraftLineItem) => Promise<void>;
 }
 
-function QuoteLineRows({ parent, children, role, canEditNetPrice, busy, onQuantity, onSetPrice, onRemove }: QuoteLineGroupProps) {
+function QuoteLineRows({ parent, children, role, canEditNetPrice, approvalSatisfied, busy, onQuantity, onSetPrice, onRemove }: QuoteLineGroupProps) {
   const [price, setPrice] = useState(String(parent.unit_price));
   const [priceError, setPriceError] = useState(false);
   const listPrice = Number(parent.list_price ?? parent.unit_price);
   const discount = listPrice > 0 ? Math.max(0, (1 - Number(parent.unit_price) / listPrice) * 100) : 0;
+  const approvalReason = pricingApprovalReason(parent.approval_reason);
 
   useEffect(() => setPrice(String(parent.unit_price)), [parent.unit_price]);
 
@@ -451,7 +473,7 @@ function QuoteLineRows({ parent, children, role, canEditNetPrice, busy, onQuanti
         <TableCell className="quote-product-cell">
           <div className="line-title-row">
             <h4>{parent.title}</h4>
-            {parent.approval_required && <Badge className="status-warning" variant="outline">Approval required</Badge>}
+            {parent.approval_required && !approvalSatisfied && <Badge className="status-warning" variant="outline">Approval required</Badge>}
           </div>
           <p>{parent.sku} · {humanize(parent.category)}</p>
           <span className="mobile-line-total">{currency.format(lineTotal(parent))} total</span>
@@ -515,14 +537,15 @@ function QuoteLineRows({ parent, children, role, canEditNetPrice, busy, onQuanti
         </TableCell>
       </TableRow>
 
-      {(parent.approval_reason || (role === "manager" && parent.gross_margin_pct != null)) && (
-        <TableRow className="line-insights-row">
-          <TableCell colSpan={7}>
+      {(approvalReason || (role !== "seller" && parent.gross_margin_pct != null)) && (
+        <TableRow className={`line-insights-row${approvalSatisfied ? " line-insights-resolved" : ""}`}>
+          <TableCell colSpan={5} className="line-insights-content">
             <div className="line-insights">
-            {parent.approval_reason && <span className="status-warning"><TriangleAlert aria-hidden="true" /> {parent.approval_reason}</span>}
-            {role === "manager" && parent.gross_margin_pct != null && <span>{Number(parent.gross_margin_pct).toFixed(1)}% gross margin</span>}
+            {approvalReason && <span className={approvalSatisfied ? undefined : "status-warning"}>{!approvalSatisfied && <TriangleAlert aria-hidden="true" />} {approvalReason}</span>}
+            {role !== "seller" && parent.gross_margin_pct != null && <span>{Number(parent.gross_margin_pct).toFixed(1)}% gross margin</span>}
             </div>
           </TableCell>
+          <TableCell colSpan={2} className="quote-optional-columns" aria-hidden="true" />
         </TableRow>
       )}
 

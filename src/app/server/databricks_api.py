@@ -87,11 +87,19 @@ class ConversationalAgentOutput(RuntimeError):
 # (cached in lakebase). No static/mock catalog is read at runtime.
 # --------------------------------------------------------------------------- #
 def account_lookup() -> dict[str, dict[str, Any]]:
-    return {a["account_id"]: a for a in lakebase.get_accounts()}
+    from .sales_workspace import merge_accounts
+    return {a["account_id"]: a for a in merge_accounts(lakebase.get_accounts())}
 
 
 def account_names() -> dict[str, str]:
-    return {a["account_id"]: a["name"] for a in lakebase.get_accounts()}
+    return {key: account["name"] for key, account in account_lookup().items()}
+
+
+def _pricing_account(account_id: str | None) -> dict[str, Any]:
+    if not account_id:
+        return {}
+    from .sales_workspace import ensure_active_account
+    return ensure_active_account(account_id)
 
 
 def products_by_sku() -> dict[str, dict[str, Any]]:
@@ -105,12 +113,25 @@ def warranty_rules_by_sku() -> dict[str, dict[str, Any]]:
     Reads the Lakebase-synced ``warranty_eligibility`` table (cached ~5 min) so the
     demo is data-driven and editable without a redeploy. Falls back to the in-memory
     seed if the table is unavailable or hasn't picked up the newer columns yet, so
-    behavior is always well-defined."""
+    behavior is always well-defined. The matching catalog Care product supplies
+    the current plan title; the rule retains authority over eligibility and rate."""
     try:
         rows = lakebase.get_warranty_eligibility()
     except Exception:  # table missing / older sync / connection blip
         rows = []
-    return warranty_rules_from_rows(rows or build_warranty_eligibility_rows())
+    rules = {
+        sku: dict(rule)
+        for sku, rule in warranty_rules_from_rows(rows or build_warranty_eligibility_rows()).items()
+    }
+    try:
+        catalog = products_by_sku()
+    except Exception:  # Preserve the existing rule title when catalog fixtures are unavailable.
+        catalog = {}
+    for rule in rules.values():
+        title = catalog.get(rule.get("warranty_sku"), {}).get("title")
+        if isinstance(title, str) and title.strip():
+            rule["warranty_title"] = title.strip()
+    return rules
 
 
 def _segment_pricing_index() -> dict[tuple[str, str], dict[str, Any]]:
@@ -127,8 +148,14 @@ def gross_margin_pct(price: float, cost: float) -> float:
     return round(((price - cost) / price) * 100, 1)
 
 
-def recommended_price(product: dict[str, Any], segment: str) -> float:
-    idx = _segment_pricing_index()
+def recommended_price(
+    product: dict[str, Any],
+    segment: str,
+    *,
+    pricing_index: dict[tuple[str, str], dict[str, Any]] | None = None,
+) -> float:
+    """Apply the same account-price policy to full or bounded pricing facts."""
+    idx = _segment_pricing_index() if pricing_index is None else pricing_index
     row = idx.get((product["sku"], segment)) or idx.get((product["sku"], "mid-market"))
     if row and row.get("recommended_price") is not None:
         return float(row["recommended_price"])
@@ -169,7 +196,7 @@ def build_catalog_line(
     product = products_by_sku().get(sku)
     if product is None:
         return None
-    account = account_lookup().get(account_id or "", {})
+    account = _pricing_account(account_id)
     segment = account.get("segment", "mid-market")
     qty = max(1, int(quantity or 1))
     price = recommended_price(product, segment)
@@ -226,7 +253,7 @@ def reprice_catalog_line(
     product = products_by_sku().get(sku)
     if product is None:
         return None
-    account = account_lookup().get(account_id or "", {})
+    account = _pricing_account(account_id)
     qty = max(1, int(quantity or 1))
     price = round(max(float(unit_price), 0.0), 2)
     cost = supplier_cost(product)
@@ -281,7 +308,7 @@ def _recommendation_from_structured_output(
     auto_attach_care_plan: bool = True,
     max_seller_discount_pct: float = 100.0,
 ) -> dict[str, Any]:
-    account = account_lookup().get(account_id or "", {})
+    account = _pricing_account(account_id)
     existing_skus = {line.sku for line in current_order_lines}
     replace_existing = apply_mode == "replace"
     items: list[dict[str, Any]] = []

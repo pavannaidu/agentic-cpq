@@ -27,13 +27,13 @@ class ActorContext:
 
     @property
     def can_manage(self) -> bool:
-        return "manager" in self.allowed_views
+        return bool({"manager", "vp"}.intersection(self.allowed_views))
 
     def authorize_view(self, requested: str | None) -> str:
         view = (requested or "seller").strip().lower()
         if view == "demo":
             view = "manager"
-        if view not in {"seller", "manager"}:
+        if view not in {"seller", "manager", "vp"}:
             view = "seller"
         if view not in self.allowed_views:
             raise HTTPException(
@@ -72,7 +72,8 @@ def actor_from_request(request: Request, settings: Settings) -> ActorContext:
     actor_email = (email or LOCAL_ACTOR_EMAIL).casefold()
     is_local = not settings.is_databricks_app and not authenticated
     manager_allowed = is_local or actor_email in settings.manager_email_allowlist
-    allowed = ("seller", "manager") if manager_allowed else ("seller",)
+    vp_allowed = actor_email in getattr(settings, "vp_email_allowlist", frozenset())
+    allowed = ("seller",) + (("manager",) if manager_allowed else ()) + (("vp",) if vp_allowed else ())
     execution_identity = (
         f"databricks-app:{settings.databricks_app_name}"
         if settings.is_databricks_app

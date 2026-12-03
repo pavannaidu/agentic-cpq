@@ -1,4 +1,4 @@
-.DS_Store
+# Python environments and caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -6,14 +6,45 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
+
+# JavaScript dependencies and generated application assets
+node_modules/
+dist/
+src/app/static/
+
+# Credentials and machine-specific settings
 .env
 .env.*
 !.env.example
-node_modules/
-dist/
-data/
+.DS_Store
+.vscode/
+.idea/
+.isaac/
+
+# Databricks state and generated guidance
 .databricks/
-src/app/static/
 src/bootstrap/genie_guidance_docs/
+
+# Local inputs, exports and scratch work
+data/
 output/
 tmp/
+.pages.json
+
+# Public documentation is an explicit allowlist. Keep working notes, decks,
+# exports, capture metadata and original screenshots under docs/local/.
+/docs/*
+!/docs/setup.md
+!/docs/architecture.md
+!/docs/images/
+/docs/images/*
+!/docs/images/quote-workspace.png
+!/docs/images/existing-quote-review.png
+
+# Keep portable Agent Bricks project identity; ignore generated tooling state.
+src/app/.agentbricks/*
+!src/app/.agentbricks/project.toml
+src/app/agent-bricks-migrate/
+src/app/.claude/skills/agent-bricks-migrate/
+src/app/.agent/skills/agent-bricks-migrate/
+src/app/.agents/skills/agent-bricks-migrate/

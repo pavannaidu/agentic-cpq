@@ -7,6 +7,7 @@ import {
   groupQuoteLines,
   historyDiff,
   lineKey,
+  pricingApprovalReason,
   quoteSnapshot,
   safeExternalUrl,
   sanitizeDraftForRole,
@@ -25,6 +26,20 @@ function line(overrides: Partial<DraftLineItem> = {}): DraftLineItem {
   };
 }
 
+describe("pricing rule descriptions", () => {
+  it("keeps legacy line rules independent of the quote's approval route", () => {
+    expect(pricingApprovalReason("Enterprise-segment capital purchase over $18,500 requires manager review."))
+      .toBe("Enterprise-segment capital purchase over $18,500 requires pricing approval.");
+    expect(pricingApprovalReason("Manager review required")).toBe("Pricing approval required");
+  });
+
+  it("preserves the actual rule and handles missing descriptions", () => {
+    expect(pricingApprovalReason("Gross margin 20% is below the approval floor of 24%."))
+      .toBe("Gross margin 20% is below the approval floor of 24%.");
+    expect(pricingApprovalReason(null)).toBe("");
+  });
+});
+
 describe("quote line grouping", () => {
   it("nests add-ons beneath the equipment they cover and preserves orphans", () => {
     const equipment = line();
@@ -40,6 +55,35 @@ describe("quote line grouping", () => {
 });
 
 describe("quote diffs", () => {
+  it("includes Equipment Care when an expansion crosses the whole-quote approval threshold", () => {
+    const current = [
+      line({ quantity: 2, unit_price: 24_700, total_price: 49_400 }),
+      line({ sku: "CARE", is_addon: true, covers_sku: "EQUIP-1", quantity: 2, unit_price: 2470, total_price: 4940 }),
+    ];
+    const proposed = [
+      { ...current[0], quantity: 3, total_price: 74_100 },
+      { ...current[1], quantity: 3, total_price: 7410 },
+    ];
+
+    const diff = computeQuoteDiff(current, proposed, "replace");
+
+    expect(diff.currentTotal).toBe(54_340);
+    expect(diff.proposedTotal).toBe(81_510);
+    expect(diff.currentApproval).toBe(false);
+    expect(diff.proposedApproval).toBe(true);
+    expect(diff.protectionTotal).toBe(7410);
+  });
+
+  it("uses the configured threshold for both snapshots and requires approval only above its boundary", () => {
+    const current = [line({ unit_price: 55_000 })];
+    const proposed = [line({ unit_price: 65_000 })];
+
+    expect(computeQuoteDiff(current, proposed, "replace", 50_000)).toMatchObject({ currentApproval: true, proposedApproval: true });
+    expect(computeQuoteDiff(current, proposed, "replace", 60_000)).toMatchObject({ currentApproval: false, proposedApproval: true });
+    expect(computeQuoteDiff(current, proposed, "replace", 65_000)).toMatchObject({ currentApproval: false, proposedApproval: false });
+    expect(computeQuoteDiff(current, proposed, "replace", 90_000)).toMatchObject({ currentApproval: false, proposedApproval: false });
+  });
+
   it("merges changed lines and adds new lines without removing untouched lines", () => {
     const current = [
       line({ quantity: 1, unit_price: 1_000 }),

@@ -12,6 +12,28 @@ const REQUEST: AgentRequest = {
   recommendation_context: {},
 };
 
+describe("quote conversation thread API", () => {
+  it("encodes quote/thread pagination and keeps role selection in the protected request", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 200 }));
+    await api.threads("draft/one", "manager", "thread/older");
+    await api.createThread("draft/one", "manager");
+    await api.thread("draft/one", "thread/two", "seller", 123);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/draft-orders/draft%2Fone/threads?view_role=manager&limit=50&before_thread_id=thread%2Folder", expect.any(Object));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/draft-orders/draft%2Fone/threads?view_role=manager", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock.mock.calls[1][1]).not.toHaveProperty("body");
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/draft-orders/draft%2Fone/threads/thread%2Ftwo?view_role=seller&limit=50&before_id=123", expect.any(Object));
+  });
+
+  it("scopes active plans, suggestions and recommendation context to the captured thread", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 200 }));
+    await api.activePlan("draft/one", "seller", "thread/two");
+    await api.followups("draft/one", "account-1", "seller", undefined, "thread/two");
+    await api.recommendationForRole("draft/one", "seller", "thread/two");
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/draft-orders/draft%2Fone/agent-plan?view_role=seller&conversation_thread_id=thread%2Ftwo", expect.any(Object));
+    for (const call of fetchMock.mock.calls.slice(1)) expect(JSON.parse(String(call[1]?.body))).toHaveProperty("conversation_thread_id", "thread/two");
+  });
+});
+
 afterEach(() => vi.restoreAllMocks());
 
 describe("quotePdfUrl", () => {
@@ -22,6 +44,39 @@ describe("quotePdfUrl", () => {
     expect(quotePdfUrl("draft/one", "manager", true)).toBe(
       "/api/draft-orders/draft%2Fone/quote.pdf?view_role=manager&download=true",
     );
+  });
+
+  it("keeps structured finalization errors readable and preserves the server code", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ detail: { code: "account_archived", message: "Restore this account before creating or changing commercial quote work." } }), { status: 409 }));
+    await expect(api.generateQuotePdf("draft-one", "seller")).rejects.toMatchObject({ status: 409, code: "account_archived", message: "Restore this account before creating or changing commercial quote work." });
+  });
+});
+
+describe("accepted quote handoff download", () => {
+  it("returns the real response bytes and server filename from the authenticated fetch path", async () => {
+    const body = JSON.stringify({ quote_id: "Q-EA37EF0B3F", customer_status: "accepted", po_reference: "PO-84" });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200, headers: { "Content-Type": "application/json", "Content-Disposition": 'attachment; filename="handoff-Q-EA37EF0B3F.json"' } }));
+    const handoff = await api.downloadHandoff("draft/one");
+    const downloadedText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(handoff.blob);
+    });
+    expect(downloadedText).toBe(body);
+    expect(handoff.blob.type).toBe("application/json");
+    expect(handoff.filename).toBe("handoff-Q-EA37EF0B3F.json");
+    expect(fetchMock).toHaveBeenCalledWith("/api/draft-orders/draft%2Fone/handoff", { method: "GET", headers: { Accept: "application/json" } });
+  });
+
+  it("removes directory components from a supplied download filename", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200, headers: { "Content-Disposition": 'attachment; filename="../../handoff-Q1.json"' } }));
+    expect((await api.downloadHandoff("draft-one")).filename).toBe("handoff-Q1.json");
+  });
+
+  it("surfaces server download failures without creating a substitute document", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ detail: { code: "quote_not_accepted", message: "Only accepted quotes can be handed off." } }), { status: 409 }));
+    await expect(api.downloadHandoff("draft-one")).rejects.toMatchObject({ status: 409, code: "quote_not_accepted", message: "Only accepted quotes can be handed off." });
   });
 });
 
@@ -89,6 +144,15 @@ describe("admin settings API", () => {
 });
 
 describe("search API", () => {
+  it("encodes account and current draft scope for account-priced catalog search", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ results: [] }), { status: 200 }));
+    await api.products("scanner & cart", "seller", controller.signal, { accountId: "account/one", draftId: "draft two" });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/products/search?q=scanner%20%26%20cart&view_role=seller&account_id=account%2Fone&draft_order_id=draft%20two",
+      expect.objectContaining({ signal: controller.signal }),
+    );
+  });
   it("forwards AbortSignals to encoded product and account searches", async () => {
     const controller = new AbortController();
     const fetchMock = vi.spyOn(globalThis, "fetch")
@@ -108,6 +172,19 @@ describe("search API", () => {
       "/api/accounts/search?q=Austin%20%26%20Round%20Rock",
       expect.objectContaining({ signal: controller.signal }),
     );
+  });
+});
+
+describe("assistant edit undo API", () => {
+  it("posts the expected version, role, and caller UUID to the scoped undo endpoint", async () => {
+    const response = { order: { draft_order_id: "draft/one", version: 8, undo_available: false }, already_undone: false };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(response), { status: 200 }));
+    const request = { expected_version: 7, view_role: "manager" as const, idempotency_key: crypto.randomUUID() };
+
+    expect(await api.undoAgentEdit("draft/one", request)).toEqual(response);
+    expect(fetchMock).toHaveBeenCalledWith("/api/draft-orders/draft%2Fone/undo-agent-edit", expect.objectContaining({
+      method: "POST", body: JSON.stringify(request),
+    }));
   });
 });
 

@@ -19,8 +19,8 @@ type StepState = "complete" | "current" | "upcoming";
 export function QuoteLifecycle({ draft, approvalThreshold = QUOTE_APPROVAL_THRESHOLD }: QuoteLifecycleProps) {
   const lines = draft?.line_items ?? [];
   const quoteCreated = Boolean(draft?.quote_id) || draft?.status === "quote-created";
-  const needsApproval = lines.some((line) => Boolean(line.approval_required))
-    || Number(draft?.grand_total ?? 0) > approvalThreshold;
+  const needsApproval = draft?.approval?.status !== "approved" && (lines.some((line) => Boolean(line.approval_required))
+    || Number(draft?.grand_total ?? 0) > approvalThreshold);
   const currentStep = quoteCreated ? STEPS.length - 1 : lines.length === 0 ? 0 : needsApproval ? 1 : 2;
 
   return (

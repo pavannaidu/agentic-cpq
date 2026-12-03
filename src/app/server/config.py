@@ -34,6 +34,7 @@ class Settings:
     genie_enabled: bool
     genie_space_id: str | None
     manager_email_allowlist: frozenset[str]
+    vp_email_allowlist: frozenset[str] = frozenset()
 
     @property
     def environment(self) -> str:
@@ -62,11 +63,14 @@ class Settings:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings(
-        databricks_app_name=os.environ.get("DATABRICKS_APP_NAME", "agentic-cpq-seller-demo-dev"),
+        databricks_app_name=os.environ.get("DATABRICKS_APP_NAME", "agentic-cpq"),
         agent_prefix=os.environ.get("AGENTIC_CPQ_AGENT_PREFIX", "agentic-cpq"),
         use_mock_fallback=_as_bool(os.environ.get("AGENTIC_CPQ_USE_MOCK_FALLBACK"), False),
         agent_model=os.environ.get("AGENTIC_CPQ_AGENT_MODEL", "databricks-gpt-5-6-terra"),
-        agent_timeout_seconds=int(os.environ.get("AGENTIC_CPQ_AGENT_TIMEOUT_SECONDS", "110")),
+        agent_timeout_seconds=int(os.environ.get(
+            "AGENTIC_CPQ_AGENT_TIMEOUT_SECONDS",
+            "360" if os.environ.get("AGENTIC_CPQ_AGENT_RUNTIME", "").lower() == "agentbricks" else "110",
+        )),
         default_account_id=os.environ.get("AGENTIC_CPQ_DEFAULT_ACCOUNT_ID", "acct-riverfront"),
         followups_enabled=_as_bool(os.environ.get("AGENTIC_CPQ_FOLLOWUPS_ENABLED"), True),
         followup_endpoint=os.environ.get("AGENTIC_CPQ_FOLLOWUP_ENDPOINT", "databricks-gpt-5-6-luna"),
@@ -78,4 +82,5 @@ def get_settings() -> Settings:
         genie_enabled=_as_bool(os.environ.get("AGENTIC_CPQ_GENIE_ENABLED"), True),
         genie_space_id=os.environ.get("AGENTIC_CPQ_GENIE_SPACE_ID"),
         manager_email_allowlist=_email_allowlist("AGENTIC_CPQ_MANAGER_EMAILS"),
+        vp_email_allowlist=_email_allowlist("AGENTIC_CPQ_VP_EMAILS"),
     )

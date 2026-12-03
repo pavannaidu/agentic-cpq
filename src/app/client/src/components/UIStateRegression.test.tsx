@@ -83,7 +83,7 @@ describe("QuotePanel mutation guards", () => {
     const price = screen.getByRole("textbox", { name: "Net unit price for Imaging system" });
     expect(price).toBeDisabled();
     expect(price).toHaveAttribute("title", "Net price editing is limited to managers.");
-    expect(screen.getByRole("button", { name: "Generate PDF" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Finalize & download" })).toBeDisabled();
   });
 
   it("keeps the empty quote focused on one busy-safe catalog action", async () => {

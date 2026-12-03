@@ -1,7 +1,9 @@
 import { TooltipProvider } from "@databricks/appkit-ui/react";
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ComponentProps } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { DraftLineItem, DraftOrder, SourceFreshness } from "../types";
+import type { DraftLineItem, DraftOrder } from "../types";
 import { QuotePanel } from "./QuotePanel";
 
 const LINE: DraftLineItem = {
@@ -40,26 +42,35 @@ function TopPanels({
   dirty = false,
   draft = SAVED_REVISION,
   freshness = [],
-}: {
-  dirty?: boolean;
-  draft?: DraftOrder;
-  freshness?: SourceFreshness[];
-}) {
+  busy = false,
+  agentBusy = false,
+  role = "seller",
+  onOpenProducts = vi.fn(),
+  onQuantity = vi.fn(async () => undefined),
+  onSave = vi.fn(async () => undefined),
+  onOpenDetails = vi.fn(),
+}: Partial<Pick<ComponentProps<typeof QuotePanel>,
+  "dirty" | "draft" | "freshness" | "busy" | "agentBusy" | "role" | "onOpenProducts" | "onQuantity" | "onSave" | "onOpenDetails"
+>>) {
   return (
     <TooltipProvider>
       <QuotePanel
         account={{ account_id: "account-1", name: "River Dental" }}
         draft={draft}
         freshness={freshness}
-        role="seller"
+        role={role}
         dirty={dirty}
-        onOpenProducts={vi.fn()}
-        onQuantity={vi.fn(async () => undefined)}
+        busy={busy}
+        agentBusy={agentBusy}
+        onOpenProducts={onOpenProducts}
+        onQuantity={onQuantity}
         onSetPrice={vi.fn(async () => undefined)}
         onRemove={vi.fn(async () => undefined)}
-        onSave={vi.fn(async () => undefined)}
+        onSave={onSave}
         onSend={vi.fn(async () => undefined)}
         onCreateRevision={vi.fn(async () => undefined)}
+        onOpenDetails={onOpenDetails}
+        onSalesChanged={vi.fn()}
       />
     </TooltipProvider>
   );
@@ -98,7 +109,110 @@ describe("quote top-panel identity", () => {
 
 });
 
+describe("quote controls during Genie work", () => {
+  it.each(["draft", "saved"] as const)("keeps manual %s edits available while holding finalization", async (status) => {
+    const user = userEvent.setup();
+    const onOpenProducts = vi.fn();
+    const onQuantity = vi.fn(async () => undefined);
+    const onSave = vi.fn(async () => undefined);
+    const onOpenDetails = vi.fn();
+    const draft = { ...SAVED_REVISION, status, line_items: [{ ...LINE, quantity: 2 }] };
+    render(<TopPanels draft={draft} dirty agentBusy onOpenProducts={onOpenProducts} onQuantity={onQuantity} onSave={onSave} onOpenDetails={onOpenDetails} />);
+
+    expect(screen.getByRole("button", { name: "Decrease Imaging system quantity" })).toBeEnabled();
+    expect(screen.getByRole("textbox", { name: "Net unit price for Imaging system" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Remove Imaging system" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Finalize & download" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Add product" }));
+    await user.click(screen.getByRole("button", { name: "Increase Imaging system quantity" }));
+    await user.click(screen.getByRole("button", { name: "Quote details" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(onOpenProducts).toHaveBeenCalledOnce();
+    expect(onQuantity).toHaveBeenCalledWith(draft.line_items[0], 3);
+    expect(onOpenDetails).toHaveBeenCalledOnce();
+    expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it("retains mutation locks while a quote action is saving", () => {
+    render(<TopPanels busy dirty />);
+
+    for (const name of ["Add product", "Increase Imaging system quantity", "Remove Imaging system", "Quote details", "Save changes", "Finalize & download"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(screen.getByRole("textbox", { name: "Net unit price for Imaging system" })).toBeDisabled();
+  });
+
+  it("holds approval submission while Genie is working and restores it afterward", () => {
+    const draft: DraftOrder = {
+      ...SAVED_REVISION,
+      approval: { status: "not_requested", required_role: "manager", can_request: true, can_decide: false },
+    };
+    const { rerender } = render(<TopPanels draft={draft} agentBusy />);
+    expect(screen.getByRole("button", { name: "Request manager approval" })).toBeDisabled();
+
+    rerender(<TopPanels draft={draft} />);
+    expect(screen.getByRole("button", { name: "Request manager approval" })).toBeEnabled();
+  });
+
+  it("keeps generated PDFs and details available while holding new versions and customer updates", () => {
+    const draft: DraftOrder = { ...SAVED_REVISION, status: "quote-created", customer_status: "not_sent" };
+    const { rerender } = render(<TopPanels draft={draft} agentBusy />);
+
+    expect(screen.getByRole("button", { name: "Quote details" })).toBeEnabled();
+    expect(screen.getByRole("link", { name: "View PDF" })).toHaveAttribute("href");
+    expect(screen.getByRole("link", { name: "Download PDF" })).toHaveAttribute("href");
+    expect(screen.getByRole("button", { name: "Create new version" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Record customer status" })).toBeDisabled();
+
+    rerender(<TopPanels draft={draft} />);
+    expect(screen.getByRole("button", { name: "Create new version" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Record customer status" })).toBeEnabled();
+  });
+});
+
 describe("quote line layout", () => {
+  it("keeps approval insights on the five persistent columns with optional cells for wider layouts", () => {
+    render(<TopPanels role="manager" draft={{
+      ...SAVED_REVISION,
+      line_items: [{ ...LINE, approval_required: true, approval_reason: "Enterprise-segment capital purchase over $18,500 requires manager review.", gross_margin_pct: 28.1 }, CARE_LINE],
+    }} />);
+
+    const reason = screen.getByText(/Enterprise-segment capital purchase over \$18,500/);
+    const row = reason.closest("tr");
+    const cells = row?.querySelectorAll("td");
+    expect(row).toHaveClass("line-insights-row");
+    expect(cells).toHaveLength(2);
+    expect(cells?.[0]).toHaveAttribute("colspan", "5");
+    expect(cells?.[0]).toHaveClass("line-insights-content");
+    expect(cells?.[1]).toHaveAttribute("colspan", "2");
+    expect(cells?.[1]).toHaveClass("quote-optional-columns");
+    expect(cells?.[1]).toHaveAttribute("aria-hidden", "true");
+    expect(reason).toHaveTextContent(/pricing approval/i);
+    expect(reason).not.toHaveTextContent(/manager review/i);
+    expect(within(row as HTMLElement).getByText("28.1% gross margin")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pricing flags 1" })).toBeInTheDocument();
+  });
+
+  it("retains neutral pricing-rule audit details after approval without showing a remaining line hold", () => {
+    render(<TopPanels role="vp" draft={{
+      ...SAVED_REVISION,
+      grand_total: 109_038.72,
+      line_items: [{ ...LINE, approval_required: true, approval_reason: "Enterprise-segment capital purchase over $18,500 requires manager review.", gross_margin_pct: 28.1 }, CARE_LINE],
+      approval: { status: "approved", required_role: "vp", can_request: false, can_decide: false },
+    }} />);
+
+    expect(screen.getByRole("button", { name: "Finalize & download" })).toBeEnabled();
+    expect(screen.queryByText("Approval required", { exact: true })).not.toBeInTheDocument();
+    const reason = screen.getByText(/Enterprise-segment capital purchase over \$18,500/);
+    expect(reason).toHaveTextContent(/pricing approval/i);
+    expect(reason).not.toHaveClass("status-warning");
+    expect(reason.querySelector("svg")).toBeNull();
+    expect(reason.closest("tr")).toHaveClass("line-insights-resolved");
+    expect(screen.getByText("28.1% gross margin")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pricing flags 1" }).querySelector("svg")).toBeNull();
+  });
+
   it("aligns net pricing as financial data and exposes the full freshness copy", () => {
     const detail = "Catalog pricing refreshed from the governed workspace source at 9:45 AM";
     render(<TopPanels freshness={[{ source: "catalog", status: "fresh", detail }]} />);

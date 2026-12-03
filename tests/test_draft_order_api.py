@@ -330,6 +330,11 @@ def test_generate_quote_pdf_returns_a_locked_customer_document(monkeypatch) -> N
     generated = client.get(f"/api/draft-orders/{created['draft_order_id']}").json()
     assert generated["status"] == "quote-created"
     assert generated["quote_id"]
+    assert generated["draft_order_id"] == created["draft_order_id"]
+    assert generated["revision_number"] == created["revision_number"] == 1
+    assert generated["parent_draft_order_id"] is None
+    assert generated["source_quote_id"] is None
+    assert generated["version"] == created["version"] + 1
 
     saved_payload = main.store.get_quote(generated["quote_id"])
     rendered: list[dict] = []
