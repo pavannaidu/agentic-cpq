@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import os
 import secrets
 
 from fastapi import FastAPI
@@ -7,19 +8,21 @@ import pytest
 
 from server import workspace_assets as assets
 
+FIXTURE_HOST = os.environ.get("AGENTIC_CPQ_TEST_WORKSPACE_HOST", "demo.example.invalid")
+
 
 def test_workspace_link_uses_configured_origin_and_quotes_the_genie_id():
-    assert assets.workspace_asset_links("https://demo.cloud.databricks.com/", "space/with ?query#") == [{
+    assert assets.workspace_asset_links(f"https://{FIXTURE_HOST}/", "space/with ?query#") == [{
         "label": "Open Genie space",
-        "url": "https://demo.cloud.databricks.com/genie/rooms/space%2Fwith%20%3Fquery%23",
+        "url": f"https://{FIXTURE_HOST}/genie/rooms/space%2Fwith%20%3Fquery%23",
     }]
-    assert assets.workspace_asset_links("demo.cloud.databricks.com", "space-id")[0]["url"] == (
-        "https://demo.cloud.databricks.com/genie/rooms/space-id"
+    assert assets.workspace_asset_links(FIXTURE_HOST, "space-id")[0]["url"] == (
+        f"https://{FIXTURE_HOST}/genie/rooms/space-id"
     )
 
 
 @pytest.mark.parametrize("host", [
-    "", "http://demo.cloud.databricks.com", "javascript://example.com",
+    "", f"http://{FIXTURE_HOST}", "javascript://example.com",
     "https://example.com/path",
     "https://example.com?key=value", "https://example.com#fragment",
     "https://example.com:invalid", "https://example.com\\@other.com", "https://bad host.com",
@@ -35,11 +38,11 @@ def test_workspace_origin_rejects_embedded_credentials():
 
 @pytest.mark.parametrize("space", [None, "", "   "])
 def test_missing_genie_configuration_omits_the_link(space):
-    assert assets.workspace_asset_links("https://demo.cloud.databricks.com", space) == []
+    assert assets.workspace_asset_links(f"https://{FIXTURE_HOST}", space) == []
 
 
 def test_asset_endpoint_exposes_only_the_configured_link(monkeypatch):
-    monkeypatch.setenv("DATABRICKS_HOST", "demo.cloud.databricks.com")
+    monkeypatch.setenv("DATABRICKS_HOST", FIXTURE_HOST)
     monkeypatch.setenv("UNRELATED_SENSITIVE_SETTING", "must-not-be-in-response")
     monkeypatch.setattr(assets, "get_settings", lambda: SimpleNamespace(genie_space_id="configured-space"))
     app = FastAPI()
@@ -48,5 +51,5 @@ def test_asset_endpoint_exposes_only_the_configured_link(monkeypatch):
         response = client.get("/api/workspace-assets")
     assert response.status_code == 200
     assert response.json() == {"links": [{
-        "label": "Open Genie space", "url": "https://demo.cloud.databricks.com/genie/rooms/configured-space",
+        "label": "Open Genie space", "url": f"https://{FIXTURE_HOST}/genie/rooms/configured-space",
     }]}

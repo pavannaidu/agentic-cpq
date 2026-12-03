@@ -2,6 +2,8 @@
 
 Build and revise equipment quotes in a conversational workspace on Databricks. The assistant uses account context and catalog pricing to propose changes for the seller to review and confirm.
 
+Open **About Agentic CPQ → Open Genie space** to inspect the underlying Genie Agent in Databricks. The link uses the workspace host and Genie ID supplied by runtime configuration.
+
 ![Agentic CPQ previewing a four-room expansion beside the current three-room quote](docs/images/quote-workspace.png)
 
 *Screenshots use synthetic accounts and demo pricing.*
