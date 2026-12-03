@@ -8,7 +8,7 @@ export interface Account {
   state?: string;
   specialty?: string;
   segment?: string;
-  account_record_type?: "synthetic_demo_account" | "public_demo_prospect" | string;
+  account_record_type?: "synthetic_demo_account" | "synthetic_demo_prospect" | string;
   relationship_status?: string;
   provenance_url?: string | null;
   chair_count?: number;

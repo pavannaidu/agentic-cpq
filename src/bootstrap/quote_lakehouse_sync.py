@@ -58,7 +58,7 @@ COLUMN_DESCRIPTIONS = {
     "revision_number": "Revision sequence within a linked draft family; not unique across all accounts or workspaces.",
     "parent_draft_order_id": "Immediate prior workspace revision, when this draft revises a generated quote.",
     "source_quote_id": "Generated document from which this workspace revision was created.",
-    "account_record_type": "Provenance boundary. public_demo_prospect is public research and must not be described as a customer.",
+    "account_record_type": "Provenance boundary. synthetic_demo_prospect is fictional; .example domains are illustrative, not live evidence. Never describe demo prospects as real customers.",
     "archived": "Whether this account is archived in the app; retained for historical reporting.",
     "lakehouse_synced_at": "Native CDF _timestamp of this retained row event, not feed-health telemetry. An old unchanged row does not imply replication lag; consult native CDF status/last_sync_time for feed health.",
 }

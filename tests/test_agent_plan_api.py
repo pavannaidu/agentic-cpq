@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -445,7 +446,7 @@ def test_get_renews_confirmation_after_server_secret_rotation(plan_api, monkeypa
     draft = _create_draft(client)
     plan = _stream_plan(client, draft)
     old_token = plan["action_proposal"]["confirmation"]["token"]
-    monkeypatch.setattr(main, "_plan_confirmation_secret", b"rotated-process-secret")
+    monkeypatch.setattr(main, "_plan_confirmation_secret", secrets.token_bytes(32))
 
     renewed = client.get(
         f"/api/draft-orders/{draft['draft_order_id']}/agent-plan"

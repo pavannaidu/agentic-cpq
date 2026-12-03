@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -76,8 +77,9 @@ def test_plan_contract_carries_deterministic_scenario_and_is_json_safe() -> None
 
 def test_confirmation_token_is_signed_expiring_and_context_bound() -> None:
     now = datetime(2026, 9, 14, 12, 0, tzinfo=UTC)
+    signing_key = secrets.token_bytes(32)
     issued = issue_confirmation_token(
-        secret="a-production-strength-confirmation-secret",
+        secret=signing_key,
         actor_email="Seller@Example.com",
         account_id="acct-riverfront",
         draft_order_id="draft-1",
@@ -91,7 +93,7 @@ def test_confirmation_token_is_signed_expiring_and_context_bound() -> None:
 
     claims = verify_confirmation_token(
         issued.token,
-        secret="a-production-strength-confirmation-secret",
+        secret=signing_key,
         actor_email="seller@example.com",
         account_id="acct-riverfront",
         draft_order_id="draft-1",
@@ -107,21 +109,21 @@ def test_confirmation_token_is_signed_expiring_and_context_bound() -> None:
     with pytest.raises(ConfirmationTokenError, match="draft version"):
         verify_confirmation_token(
             issued.token,
-            secret="a-production-strength-confirmation-secret",
+            secret=signing_key,
             draft_version=5,
             now=now,
         )
     with pytest.raises(ConfirmationTokenError, match="expired"):
         verify_confirmation_token(
             issued.token,
-            secret="a-production-strength-confirmation-secret",
+            secret=signing_key,
             now=now + timedelta(seconds=60),
         )
     tampered = ("A" if issued.token[0] != "A" else "B") + issued.token[1:]
     with pytest.raises(ConfirmationTokenError):
         verify_confirmation_token(
             tampered,
-            secret="a-production-strength-confirmation-secret",
+            secret=signing_key,
             now=now,
         )
 

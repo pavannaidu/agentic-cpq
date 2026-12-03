@@ -31,6 +31,8 @@ See the [architecture overview](docs/architecture.md) for the agent and data flo
 
 This demo requires access to configured Databricks, Genie, model-serving and Lakebase resources. The [setup guide](docs/setup.md) covers dependencies, resource bindings, local development and deployment.
 
+Set the DAB variable `plan_confirmation_secret_scope` to an existing Databricks secret scope and `plan_confirmation_secret_key` to its key name (default: `agentic-cpq-plan-confirmation-secret`). The `plan-confirmation-secret` resource injects the value as `AGENTIC_CPQ_PLAN_CONFIRMATION_SECRET` at runtime. Databricks and Lakebase authentication use the app service principal and short-lived OAuth credentials. Unit tests generate temporary random signing keys and never read production secrets.
+
 The checked-in bundle contains the reference workspace configuration. Override its bindings for your own installation. Accounts and prices are illustrative, and the app does not submit orders or send quotes to customers.
 
 ## Source layout

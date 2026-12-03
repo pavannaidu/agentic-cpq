@@ -48,6 +48,19 @@ Review these files before deployment; their checked-in defaults describe an exis
 
 Bundle variables can be overridden for your target, including through `BUNDLE_VAR_<variable_name>` environment variables. Distinguish the Postgres database **resource path** from its physical database name; do not derive one by changing punctuation in the other. Keep the experiment ID bound to the app aligned with the experiment name in `agent.toml`.
 
+### Runtime secret binding
+
+| Setting | Required name |
+| --- | --- |
+| `plan_confirmation_secret_scope` | Your existing Databricks secret scope; required DAB variable. |
+| `plan_confirmation_secret_key` | Key in that scope; defaults to `agentic-cpq-plan-confirmation-secret`. |
+| App resource | `plan-confirmation-secret`, with `READ` permission. |
+| Injected environment variable | `AGENTIC_CPQ_PLAN_CONFIRMATION_SECRET`. |
+
+Provision a cryptographically random signing value in the chosen scope through Databricks secret management. Store only scope/key names in configuration. Databricks Apps resolves the resource into the environment at runtime; `server/config.py` reads it, and a deployed app with quote planning enabled refuses to start without it. Keep the existing scope, key and signing value for upgrades. An intentional rotation invalidates outstanding confirmation tokens and requires a controlled app restart.
+
+Databricks/model access uses the authenticated app service principal; Lakebase passwords are short-lived OAuth credentials minted by the SDK. Unit tests generate disposable random signing keys in memory and do not access any deployed secret scope. The Gateway's original signing-key findings were fixed synthetic test inputs, not live credentials; no credential rotation or history rewrite was needed for those findings.
+
 Set `AGENTIC_CPQ_MANAGER_EMAILS` and `AGENTIC_CPQ_VP_EMAILS` to comma-separated authorized identities. A UI role selection grants no permissions. Quotes above the workspace approval threshold route to a VP; other line-level pricing exceptions route to a Manager. An entitled user may hold more than one role, and decisions record the actual user and decision role.
 
 When adopting existing infrastructure, bind its resource IDs into the bundle deployment state before applying it. Changing names or deploying from an unrelated state directory can create replacement resources. Confirm the app service principal has access to every bound resource, and retain the same signing-secret value across ordinary deployments.

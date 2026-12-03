@@ -4,6 +4,7 @@ import json
 import unittest
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlparse
 
 from agentic_cpq_demo.demo_data import (
     ACCOUNTS,
@@ -158,34 +159,36 @@ class SearchableDemoDataQualityTests(unittest.TestCase):
             self.assertEqual(len(rows), len(PRODUCTS), builder.__name__)
             self.assertEqual({row["sku"] for row in rows}, expected_skus, builder.__name__)
 
-    def test_accounts_have_unique_ids_and_public_prospect_count(self) -> None:
+    def test_accounts_have_unique_ids_and_synthetic_prospect_count(self) -> None:
         account_ids = [account["account_id"] for account in ACCOUNTS]
 
         self.assertGreaterEqual(len(ACCOUNTS), 20)
         self.assertEqual(len(account_ids), len(set(account_ids)))
         self.assertTrue(all(account["demo_record"] is True for account in ACCOUNTS))
 
-    def test_public_demo_prospects_have_official_provenance_without_customer_claims(self) -> None:
+    def test_synthetic_demo_prospects_have_reserved_domains_without_customer_claims(self) -> None:
         expected = {
-            "Heartland Dental": "https://heartland.com/",
-            "PDS Health": "https://www.pdshealth.com/",
-            "Aspen Dental": "https://www.aspendental.com/",
-            "Dental Care Alliance": "https://www.dentalcarealliance.net/",
-            "MB2 Dental": "https://mb2dental.com/",
+            "Prairie Dental Collective": "https://prairie-dental.example/",
+            "Summit Dental Network": "https://summit-dental.example/",
+            "Evergreen Dental Centers": "https://evergreen-dental.example/",
+            "Harbor Dental Alliance": "https://harbor-dental.example/",
+            "Keystone Dental Partners": "https://keystone-dental.example/",
         }
         prospects = {
             account["name"]: account
             for account in ACCOUNTS
-            if account["account_record_type"] == "public_demo_prospect"
+            if account["account_record_type"] == "synthetic_demo_prospect"
         }
 
         self.assertEqual(set(prospects), set(expected))
-        for name, official_url in expected.items():
+        for name, illustrative_url in expected.items():
             account = prospects[name]
+            self.assertEqual(account["account_id"], "prospect-" + name.lower().replace(" ", "-"))
             self.assertEqual(account["relationship_status"], "demo_prospect_not_a_customer")
-            self.assertEqual(account["provenance_source"], "official_website")
-            self.assertEqual(account["provenance_url"], official_url)
-            self.assertEqual(account["provenance_verified_on"], "2026-09-10")
+            self.assertEqual(account["provenance_source"], "synthetic_fixture")
+            self.assertEqual(account["provenance_url"], illustrative_url)
+            self.assertTrue(urlparse(account["provenance_url"]).hostname.endswith(".example"))
+            self.assertIsNone(account["provenance_verified_on"])
             self.assertIsNone(account["erp_customer_id"])
             self.assertIsNone(account["salesforce_account_id"])
             self.assertIsNone(account["annual_spend_usd"])
@@ -196,7 +199,7 @@ class SearchableDemoDataQualityTests(unittest.TestCase):
         order_account_ids = {row["account_id"] for row in build_equipment_order_history_rows()}
         self.assertFalse(prospect_ids & order_account_ids)
 
-    def test_genie_account_guidance_preserves_public_prospect_boundary(self) -> None:
+    def test_genie_account_guidance_preserves_synthetic_prospect_boundary(self) -> None:
         serialized = json.loads(
             build_genie_serialized_space("catalog", "schema", "cpq_guidance")
         )
@@ -210,9 +213,10 @@ class SearchableDemoDataQualityTests(unittest.TestCase):
             for instruction in serialized["instructions"]["text_instructions"]
         )
 
-        self.assertIn("public_demo_prospect", account_table["description"][0])
+        self.assertIn("synthetic_demo_prospect", account_table["description"][0])
         self.assertIn("do not assert a customer relationship", account_table["description"][0])
-        self.assertIn("public research only", instructions)
+        self.assertIn("fictional demo prospect", instructions)
+        self.assertIn("must not be cited as a live source", instructions)
         self.assertIn("never imply a customer relationship", instructions)
 
 

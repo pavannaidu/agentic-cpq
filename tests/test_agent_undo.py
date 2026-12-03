@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import secrets
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,7 +38,7 @@ def _ready():
     plan = store.create_plan(QuotePlan(account_id=order.account_id, draft_order_id=order.draft_order_id,
                                       draft_version=order.version, goal="Update equipment"), ACTOR)
     confirmation = issue_confirmation_token(
-        secret="test-undo-secret", actor_email=ACTOR, account_id=order.account_id,
+        secret=secrets.token_bytes(32), actor_email=ACTOR, account_id=order.account_id,
         draft_order_id=order.draft_order_id, draft_version=order.version,
         plan_id=plan.plan_id, plan_revision=2, idempotency_key="apply-edit",
     )

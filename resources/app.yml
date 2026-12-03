@@ -37,8 +37,8 @@ resources:
             permission: CAN_QUERY
         - name: plan-confirmation-secret
           secret:
-            scope: pavan_naidu
-            key: agentic-cpq-plan-confirmation-secret
+            scope: ${var.plan_confirmation_secret_scope}
+            key: ${var.plan_confirmation_secret_key}
             permission: READ
         - name: agentbricks-trace-experiment
           experiment:

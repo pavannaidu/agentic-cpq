@@ -41,6 +41,11 @@ variables:
   trace_experiment_id:
     description: MLflow experiment bound to the app for Agent Bricks tracing; override for production.
     default: "3217826728786422"
+  plan_confirmation_secret_scope:
+    description: Existing Databricks secret scope containing the stable quote-confirmation signing key. Supply the scope name, never its value.
+  plan_confirmation_secret_key:
+    description: Key name within the configured secret scope; the app receives its value only at runtime.
+    default: agentic-cpq-plan-confirmation-secret
   lakebase_instance:
     description: Lakebase (managed Postgres) database instance backing quotes + catalog.
     default: dbdemosonlinestorepavannaidu
