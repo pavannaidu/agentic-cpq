@@ -1,0 +1,13 @@
+{
+  "install_id": "demo-001",
+  "profile": "DEMO",
+  "workspace_user": "demo.user@example.com",
+  "catalog": "demo_catalog",
+  "warehouse_id": "REPLACE_WITH_EXISTING_WAREHOUSE_ID",
+  "postgres_branch": "projects/demo-project/branches/production",
+  "postgres_role": "projects/demo-project/branches/production/roles/REPLACE_WITH_EXISTING_ROLE_ID",
+  "quote_model": "databricks-gpt-5-6-terra",
+  "followup_model": "databricks-gpt-5-6-luna",
+  "manager_emails": "",
+  "vp_emails": ""
+}

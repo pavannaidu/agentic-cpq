@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,11 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "bootstrap"))
 import deploy_agentbricks_app as deployer  # noqa: E402
+
+
+WORKSPACE_FIXTURE_ROOT = os.environ.get(
+    "AGENTIC_CPQ_TEST_WORKSPACE_ROOT", "/Workspace/Shared/agentic-cpq-fixtures",
+).rstrip("/")
 
 
 @pytest.fixture
@@ -48,7 +54,7 @@ def _args(project, **changes):
     return SimpleNamespace(**{
         "profile": "chosen-fevm",
         "app": "existing-cpq",
-        "workspace_path": "/Workspace/Users/test/cpq-agentbricks-new",
+        "workspace_path": f"{WORKSPACE_FIXTURE_ROOT}/cpq-agentbricks-new",
         "source": str(project.source),
         "artifacts_dir": str(project.root / "artifacts"),
         "deploy": False,
@@ -72,8 +78,8 @@ class Clients:
             ] + [{"name": "custom-resource", "reference": "preserve me"}],
             "active_deployment": {
                 "deployment_id": "previous-deployment",
-                "source_code_path": "/Workspace/Users/test/old-cpq",
-                "deployment_artifacts": {"source_code_path": "/Workspace/Users/test/old-cpq-snapshot"},
+                "source_code_path": f"{WORKSPACE_FIXTURE_ROOT}/old-cpq",
+                "deployment_artifacts": {"source_code_path": f"{WORKSPACE_FIXTURE_ROOT}/old-cpq-snapshot"},
                 "env_vars": [{"name": "SECRET", "value": "DO-NOT-BACK-UP"}],
             },
         }
@@ -150,7 +156,7 @@ class Clients:
     def deploy(self, app, deployment):
         self.record("deploy")
         assert app == "existing-cpq"
-        assert deployment.source_code_path == "/Workspace/Users/test/cpq-agentbricks-new"
+        assert deployment.source_code_path == f"{WORKSPACE_FIXTURE_ROOT}/cpq-agentbricks-new"
         return SimpleNamespace(response=SimpleNamespace(as_dict=lambda: {
             "deployment_id": "new-deployment", "status": {"state": "IN_PROGRESS"}
         }))
@@ -205,7 +211,7 @@ def test_deploy_stages_built_assets_preserves_env_and_backs_up_only_locators(pro
     assert (project.source / "app.yaml").read_text() == original_manifest
     backup = Path(result["rollback"]).read_text()
     assert "previous-deployment" in backup
-    assert "/Workspace/Users/test/old-cpq-snapshot" in backup
+    assert f"{WORKSPACE_FIXTURE_ROOT}/old-cpq-snapshot" in backup
     assert "custom-resource" in backup
     assert "DO-NOT-BACK-UP" not in backup
     assert clients.synced[0][2] == str(stage)
@@ -255,7 +261,7 @@ def test_existing_source_upload_path_is_never_overwritten(project):
     clients = Clients()
     with pytest.raises(ValueError, match="distinct workspace path"):
         deployer.run(
-            _args(project, deploy=True, workspace_path="/Workspace/Users/test/old-cpq/staging"),
+            _args(project, deploy=True, workspace_path=f"{WORKSPACE_FIXTURE_ROOT}/old-cpq/staging"),
             clients=clients,
             sync=clients.sync,
         )

@@ -27,6 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warehouse-id", required=True)
     parser.add_argument("--environment", required=True)
     parser.add_argument("--agent-prefix", required=True)
+    parser.add_argument("--lifecycle-owner", default="", help="Optional ownership marker for an isolated lifecycle installation.")
     parser.add_argument(
         "--genie-space-id",
         default=os.environ.get("AGENTIC_CPQ_GENIE_SPACE_ID"),
@@ -66,7 +67,10 @@ def ensure_genie_space(
     warehouse_id: str,
     serialized_space: str,
     genie_space_id: str | None = None,
+    ownership_marker: str = "",
 ) -> dict[str, Any]:
+    if ownership_marker:
+        description = ownership_marker
     space_id = (genie_space_id or "").strip()
     if not space_id:
         response = call_api(spark, "GET", "/api/2.0/genie/spaces")
@@ -82,6 +86,8 @@ def ensure_genie_space(
             f"/api/2.0/genie/spaces/{space_id}",
             query={"include_serialized_space": "true"},
         )
+        if ownership_marker and existing.get("description") != ownership_marker:
+            raise ValueError("Existing Genie space is not owned by this lifecycle installation.")
         exported = existing.get("serialized_space")
         if not isinstance(exported, str) or not exported.strip():
             raise ValueError("Existing Genie serialized_space is unavailable; refusing to replace it.")
@@ -139,13 +145,14 @@ def main() -> None:
     genie = ensure_genie_space(
         spark,
         title=genie_space_title(args.agent_prefix, args.environment),
-        description=(
+        description=args.lifecycle_owner or (
             "Unified Agentic CPQ intelligence for structured CPQ data "
             "and cited guidance documents."
         ),
         warehouse_id=args.warehouse_id,
         serialized_space=serialized_space,
         genie_space_id=args.genie_space_id,
+        ownership_marker=args.lifecycle_owner,
     )
 
     genie_id = _resource_id(genie, "id", "space_id", "genie_space_id")

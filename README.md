@@ -29,9 +29,9 @@ See the [architecture overview](docs/architecture.md) for the agent and data flo
 
 ## Get started
 
-This demo requires access to configured Databricks, Genie, model-serving and Lakebase resources. The [setup guide](docs/setup.md) covers dependencies, resource bindings, local development and deployment.
+For a fresh installation, follow the [setup and teardown lifecycle](setup/README.md). It uses existing Databricks platform prerequisites and creates an isolated demo namespace. Setup preserves existing reference data and quotes; fixture replacement requires the seed script's explicit `--reset-demo-data` option. The [setup guide](docs/setup.md) covers resource bindings, local development and updates to an existing deployment.
 
-Set the DAB variable `plan_confirmation_secret_scope` to an existing Databricks secret scope and `plan_confirmation_secret_key` to its key name (default: `agentic-cpq-plan-confirmation-secret`). The `plan-confirmation-secret` resource injects the value as `AGENTIC_CPQ_PLAN_CONFIRMATION_SECRET` at runtime. Databricks and Lakebase authentication use the app service principal and short-lived OAuth credentials. Unit tests generate temporary random signing keys and never read production secrets.
+For an existing deployment, set the DAB variable `plan_confirmation_secret_scope` to its Databricks secret scope and `plan_confirmation_secret_key` to its key name (default: `agentic-cpq-plan-confirmation-secret`). The isolated lifecycle can create its own scope and signing key. The `plan-confirmation-secret` resource injects the value as `AGENTIC_CPQ_PLAN_CONFIRMATION_SECRET` at runtime. Databricks and Lakebase authentication use the app service principal and short-lived OAuth credentials. Unit tests generate temporary random signing keys and never read production secrets.
 
 The checked-in bundle contains the reference workspace configuration. Override its bindings for your own installation. Accounts and prices are illustrative, and the app does not submit orders or send quotes to customers.
 
@@ -41,4 +41,5 @@ The checked-in bundle contains the reference workspace configuration. Override i
 - `src/shared/` — shared synthetic catalog and quoting logic.
 - `src/bootstrap/` — data setup, seller-guidance sources and deployment helpers.
 - `resources/` — Databricks bundle resource definitions.
+- `setup/` — scoped installation, ownership tracking and teardown.
 - `tests/` — backend tests; frontend tests live with the client.

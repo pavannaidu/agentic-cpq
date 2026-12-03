@@ -260,6 +260,34 @@ class BootstrapAgentBricksTests(unittest.TestCase):
             [{"path": "/Volumes/catalog/schema/cpq_guidance/"}],
         )
 
+    def test_lifecycle_genie_is_created_with_ownership_atomically(self) -> None:
+        calls = []
+        def api(_spark, method, path, payload=None, query=None):
+            calls.append((method, payload))
+            return {"spaces": []} if method == "GET" else {"id": "owned-genie"}
+        self.module.call_api = api
+        marker = "agentic-cpq lifecycle install=fixture ledger=unique-ledger"
+        self.module.ensure_genie_space(
+            object(), title="fixture", description="Default description", warehouse_id="warehouse",
+            serialized_space='{"version":2}', ownership_marker=marker,
+        )
+        self.assertEqual(next(payload for method, payload in calls if method == "POST")["description"], marker)
+
+    def test_lifecycle_never_adopts_unowned_genie_even_with_matching_title(self) -> None:
+        calls = []
+        def api(_spark, method, path, payload=None, query=None):
+            calls.append(method)
+            if path == "/api/2.0/genie/spaces":
+                return {"spaces": [{"id": "existing", "title": "fixture"}]}
+            return {"id": "existing", "description": "Owned by a different ledger", "serialized_space": '{"version":2}'}
+        self.module.call_api = api
+        with self.assertRaisesRegex(ValueError, "not owned"):
+            self.module.ensure_genie_space(
+                object(), title="fixture", description="Default", warehouse_id="warehouse",
+                serialized_space='{"version":2}', ownership_marker="different-ledger",
+            )
+        self.assertEqual(calls, ["GET", "GET"])
+
     def test_exactly_five_reviewed_guidance_docx_artifacts(self) -> None:
         from guidance_documents import GUIDANCE_DOCUMENT_NAMES
 

@@ -111,18 +111,31 @@ class _TokenCache:
     def _mint() -> tuple[str, datetime]:
         from databricks.sdk import WorkspaceClient
 
+        endpoint = os.environ.get("AGENTIC_CPQ_POSTGRES_ENDPOINT", "").strip()
         instance = _instance_name()
-        if not instance:
-            raise RuntimeError("AGENTIC_CPQ_LAKEBASE_INSTANCE is not set; cannot mint a Lakebase credential.")
-        cred = WorkspaceClient().database.generate_database_credential(
-            request_id=str(uuid.uuid4()),
-            instance_names=[instance],
-        )
-        expires = _parse_expiry(cred.expiration_time)
+        if not endpoint and not instance:
+            raise RuntimeError(
+                "Set AGENTIC_CPQ_POSTGRES_ENDPOINT or AGENTIC_CPQ_LAKEBASE_INSTANCE "
+                "to mint a Lakebase credential."
+            )
+        workspace = WorkspaceClient()
+        if endpoint:
+            cred = workspace.postgres.generate_database_credential(endpoint=endpoint)
+            expires = _parse_expiry(cred.expire_time)
+        else:
+            cred = workspace.database.generate_database_credential(
+                request_id=str(uuid.uuid4()),
+                instance_names=[instance],
+            )
+            expires = _parse_expiry(cred.expiration_time)
+        if not cred.token:
+            raise RuntimeError("Lakebase returned an empty database credential.")
         return cred.token, expires
 
 
 def _parse_expiry(value: Any) -> datetime:
+    if hasattr(value, "ToDatetime"):
+        return value.ToDatetime(tzinfo=timezone.utc)
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, str):

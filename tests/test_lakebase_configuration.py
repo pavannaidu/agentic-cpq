@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import secrets
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -43,6 +46,64 @@ def test_lakebase_connect_uses_bound_database(monkeypatch: pytest.MonkeyPatch) -
     lakebase._connect()
 
     assert connect.call_args.kwargs["dbname"] == "existing_quote_db"
+
+
+def test_current_postgres_endpoint_uses_runtime_oauth_and_protobuf_expiry(monkeypatch):
+    from databricks.sdk.service.postgres import DatabaseCredential
+
+    endpoint = "projects/demo/branches/production/endpoints/primary"
+    token = secrets.token_urlsafe(32)
+    workspace = Mock()
+    workspace.postgres.generate_database_credential.return_value = DatabaseCredential.from_dict({
+        "token": token, "expire_time": "2030-01-02T03:04:05Z",
+    })
+    monkeypatch.setenv("AGENTIC_CPQ_POSTGRES_ENDPOINT", endpoint)
+    monkeypatch.setenv("AGENTIC_CPQ_LAKEBASE_INSTANCE", "existing-instance")
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda: workspace)
+
+    assert lakebase._TokenCache._mint() == (token, datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
+    workspace.postgres.generate_database_credential.assert_called_once_with(endpoint=endpoint)
+    workspace.database.generate_database_credential.assert_not_called()
+
+
+def test_existing_instance_auth_is_preserved_without_endpoint(monkeypatch):
+    token = secrets.token_urlsafe(32)
+    workspace = Mock()
+    workspace.database.generate_database_credential.return_value = SimpleNamespace(
+        token=token, expiration_time="2030-01-02T03:04:05Z",
+    )
+    monkeypatch.delenv("AGENTIC_CPQ_POSTGRES_ENDPOINT", raising=False)
+    monkeypatch.setenv("AGENTIC_CPQ_LAKEBASE_INSTANCE", "existing-instance")
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda: workspace)
+
+    assert lakebase._TokenCache._mint()[0] == token
+    assert workspace.database.generate_database_credential.call_args.kwargs["instance_names"] == ["existing-instance"]
+    workspace.postgres.generate_database_credential.assert_not_called()
+
+
+@pytest.mark.parametrize("missing_token", [None, ""])
+def test_postgres_credential_failure_does_not_fall_back_to_another_database(monkeypatch, missing_token):
+    workspace = Mock()
+    workspace.postgres.generate_database_credential.return_value = SimpleNamespace(token=missing_token, expire_time=None)
+    monkeypatch.setenv("AGENTIC_CPQ_POSTGRES_ENDPOINT", "projects/demo/branches/production/endpoints/primary")
+    monkeypatch.setenv("AGENTIC_CPQ_LAKEBASE_INSTANCE", "unrelated-instance")
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda: workspace)
+
+    with pytest.raises(RuntimeError, match="empty database credential"):
+        lakebase._TokenCache._mint()
+    workspace.database.generate_database_credential.assert_not_called()
+
+
+def test_postgres_credential_api_errors_are_not_silently_retried_on_legacy_instance(monkeypatch):
+    workspace = Mock()
+    workspace.postgres.generate_database_credential.side_effect = PermissionError("endpoint access denied")
+    monkeypatch.setenv("AGENTIC_CPQ_POSTGRES_ENDPOINT", "projects/demo/branches/production/endpoints/primary")
+    monkeypatch.setenv("AGENTIC_CPQ_LAKEBASE_INSTANCE", "unrelated-instance")
+    monkeypatch.setattr("databricks.sdk.WorkspaceClient", lambda: workspace)
+
+    with pytest.raises(PermissionError, match="endpoint access denied"):
+        lakebase._TokenCache._mint()
+    workspace.database.generate_database_credential.assert_not_called()
 
 
 def test_setup_requires_explicit_database_argument(monkeypatch: pytest.MonkeyPatch) -> None:

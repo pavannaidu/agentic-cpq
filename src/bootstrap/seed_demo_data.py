@@ -34,11 +34,26 @@ from agentic_cpq_demo.demo_data import (
 )
 
 
+# Use explicit nullable types: fictional prospects intentionally have no
+# verification date, so Spark cannot infer that all-null column from rows.
+# STRING preserves the type used by the previous ISO-date fixture values.
+ACCOUNTS_SCHEMA = (
+    "id BIGINT, account_id STRING, erp_customer_id STRING, salesforce_account_id STRING, "
+    "name STRING, segment STRING, specialty STRING, growth_stage STRING, region STRING, "
+    "rep_code STRING, installed_base ARRAY<STRING>, chair_count BIGINT, num_locations BIGINT, "
+    "annual_spend_usd BIGINT, days_since_last_purchase BIGINT, demo_record BOOLEAN, "
+    "account_record_type STRING, relationship_status STRING, provenance_source STRING, "
+    "provenance_url STRING, provenance_verified_on STRING"
+)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Seed demo Unity Catalog tables and Genie guidance documents.")
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--schema", required=True)
     parser.add_argument("--guidance-volume", required=True)
+    parser.add_argument("--reset-demo-data", action="store_true",
+                        help="Explicitly overwrite fixture/reference tables and reviewed guidance; never touches operational quotes.")
     return parser.parse_args()
 
 
@@ -80,6 +95,8 @@ def _dbutils_local_file_uri(path: Path) -> str:
 
 def main() -> None:
     args = parse_args()
+    guidance_documents = _guidance_document_paths()
+    reset = bool(getattr(args, "reset_demo_data", False))
     spark = get_spark()
     dbutils = get_dbutils(spark)
 
@@ -109,14 +126,24 @@ def main() -> None:
         "source_freshness": SOURCE_FRESHNESS,
     }
 
+    seeded_tables, preserved_tables = [], []
     for table_name, rows in table_rows.items():
         fq = f"`{args.catalog}`.`{args.schema}`.`{table_name}`"
+        if not reset and spark.catalog.tableExists(fq):
+            preserved_tables.append(table_name)
+            continue
         # Add a stable surrogate `id` so every table has a primary key. Lakebase
         # synced tables (UC -> Postgres) require a PK on the source Delta table.
         keyed_rows = [{"id": index, **row} for index, row in enumerate(rows)]
-        dataframe = spark.createDataFrame(keyed_rows)
-        dataframe.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(fq)
+        dataframe = spark.createDataFrame(
+            keyed_rows, schema=ACCOUNTS_SCHEMA if table_name == "accounts" else None,
+        )
+        writer = dataframe.write.mode("overwrite" if reset else "errorifexists")
+        if reset:
+            writer = writer.option("overwriteSchema", "true")
+        writer.saveAsTable(fq)
         _ensure_primary_key(spark, fq, table_name)
+        seeded_tables.append(table_name)
 
     guidance_root = guidance_volume_path(
         args.catalog,
@@ -124,18 +151,26 @@ def main() -> None:
         args.guidance_volume,
     )
     ensure_volume_directory(spark, guidance_root)
-    guidance_documents = _guidance_document_paths()
+    existing_documents = {entry.name.rstrip("/") for entry in dbutils.fs.ls(guidance_root)}
+    copied_documents, preserved_documents = [], []
     for path in guidance_documents:
+        if not reset and path.name in existing_documents:
+            preserved_documents.append(path.name)
+            continue
+        copied_documents.append(path.name)
         dbutils.fs.cp(_dbutils_local_file_uri(path), f"{guidance_root}/{path.name}", True)
 
     print(
         json.dumps(
             {
                 "status": "ok",
-                "seeded_tables": sorted(table_rows.keys()),
+                "seeded_tables": sorted(seeded_tables),
+                "preserved_tables": sorted(preserved_tables),
+                "reset_demo_data": reset,
                 "guidance_volume": f"{args.catalog}.{args.schema}.{args.guidance_volume}",
                 "guidance_documents_path": guidance_root,
-                "guidance_document_files": [path.name for path in guidance_documents],
+                "guidance_document_files": copied_documents,
+                "preserved_guidance_documents": preserved_documents,
             },
             indent=2,
         )

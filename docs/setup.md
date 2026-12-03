@@ -2,6 +2,8 @@
 
 Agentic CPQ runs as one Databricks App: a React interface, FastAPI quote APIs, and an OpenAI Agents SDK assistant hosted by Agent Bricks Runtime. Read [Architecture](architecture.md) for the data and execution boundaries.
 
+For a new, isolated installation, start with the [setup and teardown lifecycle](../setup/README.md). It builds the frontend, provisions scoped demo resources in dependency order, deploys the app, and runs smoke checks. Its default commands show a plan; `--apply` performs the work. The guide below also covers existing deployments, manual resource bindings, and local development.
+
 ## Prerequisites
 
 - Python 3.11 or later; Node.js 22 LTS, version 22.12 or later, or Node.js 24 LTS; npm.
@@ -19,7 +21,7 @@ databricks auth login --host <WORKSPACE_URL> --profile <PROFILE>
 databricks current-user me --profile <PROFILE>
 ```
 
-## Install and build
+## Development dependencies and build
 
 From the repository root:
 
@@ -76,7 +78,7 @@ For a **fresh, isolated demo namespace**, establish resources in this order:
 3. Create or configure the curated Genie Agent with those tables, the indexed guidance Volume, and the warehouse; record its ID in the bundle variables.
 4. Deploy the reference sync and app resources, complete the snapshot syncs, grant the app identity access, and run the stack smoke checks.
 
-The seed script **overwrites demo source tables**. Do not run it against an existing installation to repair configuration or perform an upgrade. Existing installations should retain their data and resource IDs, review schema/data changes separately, and refresh only the intended snapshots. The bundle exposes `grant_app_access` and `smoke_test_stack` jobs for permission and integration checks.
+By default, the seed script creates missing synthetic source tables and guidance documents while preserving existing ones. It does not reset operational quotes or conversations. Use `--reset-demo-data` only for an intentional fixture reset in the selected demo namespace; that option overwrites the reference tables and reviewed guidance documents. A fixture reset is not a configuration repair or schema migration. Existing installations should retain their data and resource IDs, review schema/data changes separately, and refresh only the intended snapshots. The bundle exposes `grant_app_access` and `smoke_test_stack` jobs for permission and integration checks.
 
 Validate the selected target after configuring its bindings:
 
@@ -98,7 +100,7 @@ These are shared demo analytics views accessed by the app principal. They do not
 
 ## Local development
 
-Local runs use your Databricks profile. Set `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE` for an authorized development database, and set `AGENTIC_CPQ_LAKEBASE_INSTANCE` for the credential lookup currently used by `server/lakebase.py`. The role must have the required reference and writable-schema permissions. `app.yaml` is consumed by Databricks Apps; launching Python directly does not load it automatically.
+Local runs use your Databricks profile. Set `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE` for an authorized development database, and set `AGENTIC_CPQ_POSTGRES_ENDPOINT` to its `projects/.../branches/.../endpoints/...` resource path. The SDK mints and refreshes short-lived credentials for that endpoint. The isolated lifecycle configures this automatically. Existing deployments that omit the endpoint continue using their `AGENTIC_CPQ_LAKEBASE_INSTANCE` binding. The role must have the required reference and writable-schema permissions. `app.yaml` is consumed by Databricks Apps; launching Python directly does not load it automatically.
 
 ```bash
 export DATABRICKS_CONFIG_PROFILE=<PROFILE>
