@@ -1,8 +1,9 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InfoPage } from "./InfoPage";
+import { env } from "node:process";
 
-const WORKSPACE_ORIGIN = import.meta.env.VITE_TEST_WORKSPACE_ORIGIN ?? "https://workspace.example.invalid";
+const WORKSPACE_ORIGIN = env.AGENTIC_CPQ_TEST_WORKSPACE_ORIGIN ?? "https://workspace.example.invalid";
 
 describe("Agentic CPQ user guide", () => {
   beforeEach(() => {
