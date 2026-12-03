@@ -1,8 +1,12 @@
-import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InfoPage } from "./InfoPage";
 
 describe("Agentic CPQ user guide", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ links: [] }) }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
   it("presents practical quote steps instead of an architecture overview", () => {
     render(<InfoPage />);
 
@@ -17,5 +21,25 @@ describe("Agentic CPQ user guide", () => {
     render(<InfoPage />);
 
     expect(screen.getByRole("link", { name: "Quote workspace" })).toHaveAttribute("href", "/");
+  });
+
+  it("opens the configured Genie space quietly below the guide", async () => {
+    vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ links: [{
+      label: "Open Genie space", url: "https://demo.cloud.databricks.com/genie/rooms/configured-space",
+    }] }) } as Response);
+    render(<InfoPage />);
+    const link = await screen.findByRole("link", { name: "Open Genie space" });
+    expect(fetch).toHaveBeenCalledWith("/api/workspace-assets");
+    expect(link).toHaveAttribute("href", "https://demo.cloud.databricks.com/genie/rooms/configured-space");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("keeps the guide usable without workspace links", async () => {
+    vi.mocked(fetch).mockRejectedValue(new Error("Unavailable"));
+    render(<InfoPage />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(screen.getByRole("heading", { level: 1, name: "How to use Agentic CPQ" })).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Databricks workspace assets" })).not.toBeInTheDocument();
   });
 });

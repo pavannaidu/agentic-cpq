@@ -1,6 +1,8 @@
 import { Button } from "@databricks/appkit-ui/react";
-import { ArrowLeft } from "lucide-react";
-import type { ReactNode } from "react";
+import { ArrowLeft, ArrowUpRight } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+
+type WorkspaceAssetLink = { label: string; url: string };
 
 const STEPS: { title: string; content: ReactNode }[] = [
   {
@@ -45,6 +47,18 @@ const EXAMPLES = [
 ];
 
 export function InfoPage() {
+  const [assetLinks, setAssetLinks] = useState<WorkspaceAssetLink[]>([]);
+  useEffect(() => {
+    let active = true;
+    fetch("/api/workspace-assets")
+      .then((response) => response.ok ? response.json() : null)
+      .then((payload: { links?: WorkspaceAssetLink[] } | null) => {
+        if (active && Array.isArray(payload?.links)) setAssetLinks(payload.links);
+      })
+      .catch(() => { /* Optional workspace links must not interrupt the guide. */ });
+    return () => { active = false; };
+  }, []);
+
   return (
     <div className="info-page">
       <a className="info-skip-link" href="#info-content">Skip to content</a>
@@ -86,6 +100,15 @@ export function InfoPage() {
         </div>
 
         <p className="info-scope-note">Customer status is recorded manually. The app does not send email or place an order.</p>
+        {assetLinks.length > 0 && (
+          <nav className="info-assets" aria-label="Databricks workspace assets">
+            {assetLinks.map(({ label, url }) => (
+              <a key={url} href={url} target="_blank" rel="noopener noreferrer">
+                {label}<ArrowUpRight aria-hidden="true" size={14} />
+              </a>
+            ))}
+          </nav>
+        )}
       </main>
       <footer className="info-footer">Powered by <strong>Databricks</strong></footer>
     </div>

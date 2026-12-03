@@ -3864,6 +3864,10 @@ button,
 .info-example h3 { margin: 0 0 0.5rem; font-size: 0.8125rem; font-weight: 600; }
 .info-example blockquote { margin: 0; padding: 0.875rem 1rem; border-radius: var(--radius); background: var(--muted); color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.65; overflow-wrap: anywhere; user-select: text; }
 .info-scope-note { margin: 2rem 0 0; padding-top: 1.25rem; border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.6; }
+.info-assets { display: flex; flex-wrap: wrap; gap: 0.75rem 1.25rem; margin-top: 1rem; font-size: 0.8125rem; }
+.info-assets a { display: inline-flex; align-items: center; gap: 0.2rem; color: var(--muted-foreground); text-underline-offset: 0.2rem; }
+.info-assets a:hover { color: var(--foreground); }
+.info-assets a:focus-visible { outline: 2px solid var(--ring); outline-offset: 4px; border-radius: 0.15rem; }
 .info-footer { display: flex; flex: 0 0 auto; justify-content: flex-end; gap: 0.3rem; padding: 0.75rem max(1.5rem, calc((100% - var(--info-content-width)) / 2)); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: 0.75rem; }
 .info-footer strong { font-weight: 600; }
 

@@ -36,6 +36,7 @@ from .agent_plans import (
 from .auth import ActorContext, actor_from_request
 from .agent_execution import current_execution, trace_operation
 from .config import get_settings
+from .workspace_assets import router as workspace_assets_router
 from .databricks_api import (
     ConversationalAgentOutput,
     build_catalog_line,
@@ -78,6 +79,7 @@ from .redaction import (
 )
 from .quote_pdf import build_quote_pdf
 from .state import DraftConflict, DraftOrderStore
+from .usage_tracking import register_usage_tracker
 
 logger = logging.getLogger("agentic_cpq")
 settings = get_settings()
@@ -1282,7 +1284,9 @@ if os.environ.get("AGENTIC_CPQ_AGENT_RUNTIME", "").lower() == "agentbricks":
     app = agent_runtime.app
 else:
     app = FastAPI(title="Agentic CPQ", lifespan=lifespan)
+register_usage_tracker(app)
 app.mount("/static", StaticFiles(directory=static_root), name="static")
+app.include_router(workspace_assets_router)
 
 
 @app.get("/", include_in_schema=False)

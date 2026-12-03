@@ -8,9 +8,11 @@ tables — the values are therefore identical to production, just sourced in-pro
 from __future__ import annotations
 
 import sys
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ["DBDEMOS_TRACKER_DISABLED"] = "1"
 sys.path.insert(0, str(ROOT / "src" / "app"))
 sys.path.insert(0, str(ROOT / "src" / "shared"))
 
