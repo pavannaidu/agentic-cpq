@@ -4,6 +4,11 @@ The default writes reviewable local artifacts and performs no remote calls.
 ``--apply`` installs the source projections in one Postgres transaction, adopts
 or creates their schema CDF configuration, and extends an existing Genie space.
 SDK and database-driver imports are intentionally lazy.
+
+History tables and curated views normally use separate UC schemas. Deployments
+restricted to one assigned schema can opt in with --allow-shared-uc-schema;
+the installer still grants SELECT only on the six curated views and refuses
+conflicting target objects before changing the source database.
 """
 from __future__ import annotations
 
@@ -81,6 +86,7 @@ class SyncOptions:
     app_client_id: str
     artifacts_dir: Path
     apply: bool = False
+    allow_shared_uc_schema: bool = False
     wait_timeout_seconds: float = 600
     poll_interval_seconds: float = 5
 
@@ -95,6 +101,8 @@ def parse_args(argv: list[str] | None = None) -> SyncOptions:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--apply", action="store_true", help="Apply the generated setup; otherwise only write local artifacts.")
+    parser.add_argument("--allow-shared-uc-schema", action="store_true",
+                        help="Allow history tables and curated views in one assigned UC schema; grants remain view-only and existing target objects are checked before applying.")
     parser.add_argument("--wait-timeout-seconds", type=float, default=600)
     parser.add_argument("--poll-interval-seconds", type=float, default=5)
     options = SyncOptions(**vars(parser.parse_args(argv)))
@@ -113,8 +121,8 @@ def validate_options(options: SyncOptions) -> None:
         raise ValueError("The Postgres analytics schema must be dedicated to the six safe projections.")
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", options.analytics_schema):
         raise ValueError("analytics_schema must start with a letter because it is also the native CDF configuration ID.")
-    if options.raw_schema.casefold() == options.schema.casefold():
-        raise ValueError("Raw CDF history and seller-facing views require separate UC schemas.")
+    if options.raw_schema.casefold() == options.schema.casefold() and not options.allow_shared_uc_schema:
+        raise ValueError("Raw CDF history and seller-facing views require separate UC schemas unless --allow-shared-uc-schema is explicitly supplied.")
     if not re.fullmatch(r"projects/[^/]+/branches/[^/]+/endpoints/[^/]+", options.endpoint):
         raise ValueError("endpoint must be a full Postgres endpoint resource name.")
     if not re.fullmatch(r"projects/[^/]+/branches/[^/]+/databases/[^/]+", options.database_resource):
@@ -152,12 +160,15 @@ def projections() -> dict[str, dict[str, tuple[str, ...]]]:
 
 def view_statements(options: SyncOptions) -> list[str]:
     statements = []
+    # Shared namespaces may contain unrelated application objects. Never replace
+    # a newly occupied target name between preflight and view creation.
+    create = "CREATE VIEW" if options.raw_schema.casefold() == options.schema.casefold() else "CREATE OR REPLACE VIEW"
     for name, manifest in projections().items():
         columns = ", ".join(identifier(column) for column in manifest["columns"])
         keys = ", ".join(identifier(column) for column in manifest["primary_key"])
         source = qualified(options.catalog, options.raw_schema, f"lb_{name}_history")
         target = qualified(options.catalog, options.schema, f"cpq_{name}_current")
-        statements.append(f"""CREATE OR REPLACE VIEW {target}
+        statements.append(f"""{create} {target}
 COMMENT {literal(DESCRIPTIONS[name])}
 AS WITH ranked AS (
   SELECT {columns}, `_timestamp` AS lakehouse_synced_at, `_pg_change_type`,
@@ -172,7 +183,8 @@ WHERE _cpq_latest = 1 AND `_pg_change_type` <> 'delete'""")
 
 
 def schema_statements(options: SyncOptions) -> list[str]:
-    return [f"CREATE SCHEMA IF NOT EXISTS {qualified(options.catalog, schema)}" for schema in (options.raw_schema, options.schema)]
+    schemas = (options.raw_schema,) if options.raw_schema.casefold() == options.schema.casefold() else (options.raw_schema, options.schema)
+    return [f"CREATE SCHEMA IF NOT EXISTS {qualified(options.catalog, schema)}" for schema in schemas]
 
 
 def grant_statements(options: SyncOptions) -> list[str]:
@@ -233,7 +245,8 @@ def build_plan(options: SyncOptions) -> dict[str, Any]:
     validate_options(options)
     return {
         "mode": "apply" if options.apply else "plan",
-        "targets": {key: str(value) for key, value in asdict(options).items() if key not in {"apply", "wait_timeout_seconds", "poll_interval_seconds"}},
+        "targets": {key: str(value) for key, value in asdict(options).items() if key not in {"apply", "allow_shared_uc_schema", "wait_timeout_seconds", "poll_interval_seconds"}},
+        "allow_shared_uc_schema": options.allow_shared_uc_schema,
         "cdf_config": {"parent": options.database_resource, "catalog": options.catalog, "schema": options.raw_schema, "postgres_schema": options.analytics_schema},
         "source_sql": build_source_sql(options.source_schema, options.analytics_schema, options.reference_schema),
         "schema_sql": schema_statements(options),
@@ -339,6 +352,64 @@ def validate_history_metadata(table: Any, name: str) -> None:
         raise ValueError(f"CDF _sort_by for {name} must be BIGINT, found {sort_type!r}; refusing an unsafe sequence order.")
 
 
+def validate_shared_uc_targets(workspace: Any, options: SyncOptions, config: Any | None) -> set[str]:
+    """Fail closed on occupied names in an explicitly shared UC schema.
+
+    An existing history must be attributed to the exact CDF configuration already
+    verified by existing_cdf_config. An existing view must contain this installer's
+    query, rather than silently replacing another object's definition. Return the
+    validated existing view names so repeat installs can skip their creation.
+    This does not grant raw-history access or modify existing permissions.
+    """
+    if options.raw_schema.casefold() != options.schema.casefold():
+        return set()
+    validate_options(options)
+    histories = {f"lb_{name}_history".casefold() for name in PROJECTION_NAMES}
+    views = {f"cpq_{name}_current".casefold() for name in PROJECTION_NAMES}
+    if len(histories) != 6 or len(views) != 6 or histories & views:
+        raise ValueError("Shared UC history and view target names must be twelve distinct reviewed objects.")
+    statuses = {}
+    if config is not None:
+        config_name = _field(config, "name")
+        if not config_name:
+            raise ValueError("The existing CDF configuration has no identity for shared-schema validation.")
+        for status in workspace.postgres.list_cdf_statuses(parent=config_name):
+            name = str(_field(status, "postgres_table", "")).rsplit(".", 1)[-1].strip('"')
+            if name not in PROJECTION_NAMES or name in statuses:
+                raise ValueError("Shared UC schema CDF must contain exactly the reviewed projection sources without duplicates.")
+            statuses[name] = status
+
+    def existing(full_name: str) -> Any | None:
+        try:
+            return workspace.tables.get(full_name=full_name)
+        except Exception as error:
+            if _missing_table(error):
+                return None
+            raise
+
+    expected_views = dict(zip(projections(), view_statements(options)))
+    existing_views = set()
+    for name in PROJECTION_NAMES:
+        full_name = f"{options.catalog}.{options.raw_schema}.lb_{name}_history"
+        table = existing(full_name)
+        if table is not None:
+            status = statuses.get(name)
+            if status is None or _field(status, "uc_table") != full_name or _enum(_field(table, "table_type")) == "VIEW":
+                raise ValueError(f"Shared UC target {full_name} already exists without its matching native CDF history mapping.")
+            validate_history_metadata(table, name)
+        full_name = f"{options.catalog}.{options.schema}.cpq_{name}_current"
+        table = existing(full_name)
+        if table is not None:
+            definition = _field(table, "view_definition")
+            expected = expected_views[name].split("\nAS ", 1)[1]
+            normalize = lambda query: " ".join(query.strip().rstrip(";").split()).casefold()
+            if (_enum(_field(table, "table_type")) != "VIEW" or not isinstance(definition, str)
+                    or normalize(definition) != normalize(expected)):
+                raise ValueError(f"Shared UC target {full_name} is not this installer's expected current-state view; refusing to replace it.")
+            existing_views.add(full_name)
+    return existing_views
+
+
 def wait_history_tables(workspace: Any, options: SyncOptions, cdf_name: str, *, sleep: Callable = time.sleep, monotonic: Callable = time.monotonic) -> None:
     deadline = monotonic() + options.wait_timeout_seconds
     last_progress = None
@@ -409,6 +480,7 @@ def apply_sync(options: SyncOptions, workspace: Any, plan: dict[str, Any], *, co
     if not host:
         raise ValueError("Postgres endpoint does not expose a read-write host.")
     config = existing_cdf_config(workspace, options)
+    validate_shared_uc_targets(workspace, options, config)
     genie = workspace.genie.get_space(space_id=options.genie_space_id, include_serialized_space=True)
     if _field(genie, "warehouse_id") != options.warehouse_id:
         raise ValueError("Existing Genie warehouse_id differs from --warehouse-id; setup does not change the Genie warehouse.")
@@ -456,8 +528,10 @@ def apply_sync(options: SyncOptions, workspace: Any, plan: dict[str, Any], *, co
         raise ValueError("CDF configuration has no resource name; cannot inspect replication readiness.")
     wait_history_tables(workspace, options, cdf_name)
     print("Creating current-state views and granting view-only app access…", flush=True)
-    for statement in plan["view_sql"]:
-        execute_sql(workspace, options, statement)
+    existing_views = validate_shared_uc_targets(workspace, options, config)
+    for name, statement in zip(projections(), plan["view_sql"]):
+        if f"{options.catalog}.{options.schema}.cpq_{name}_current" not in existing_views:
+            execute_sql(workspace, options, statement)
     for example in plan["genie_additions"]["instructions"]["example_question_sqls"]:
         for statement in example["sql"]:
             execute_sql(workspace, options, "EXPLAIN " + statement)

@@ -4,6 +4,7 @@ The pinned Agent Bricks CLI prefixes app names. This adapter uses its 0.11.0
 provisioning clients and the Apps SDK to preserve an existing app and URL.
 Default execution only reads configuration and workspace metadata; --deploy
 creates stores/grants, uploads staged source, and starts a deployment.
+An existing app with no deployment history requires --initial-deployment.
 """
 
 from __future__ import annotations
@@ -125,9 +126,32 @@ def _update_env(target: Path, updates: dict[str, str]) -> None:
     (target / "app.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
 
 
+def _previous_source_paths(app: dict) -> set[str]:
+    active = _value(app, "active_deployment", {}) or {}
+    artifacts = _value(active, "deployment_artifacts", {}) or {}
+    return {
+        _value(app, "default_source_code_path"), _value(app, "source_code_path"),
+        _value(active, "source_code_path"), _value(artifacts, "source_code_path"),
+    } - {None, ""}
+
+
+def _validate_initial_deployment(app: dict) -> None:
+    """Fail closed if an explicit first deployment could replace existing work."""
+    if (_value(app, "active_deployment") or _value(app, "pending_deployment")
+            or _previous_source_paths(app)):
+        raise ValueError("Initial deployment requires an undeployed app with no deployment records or previous source paths.")
+    compute = _value(_value(app, "compute_status", {}) or {}, "state")
+    if compute not in {"ACTIVE", "STOPPED"}:
+        raise ValueError("Initial deployment requires idle ACTIVE or STOPPED app compute; an operation may be in progress.")
+    state = _value(_value(app, "app_status", {}) or {}, "state")
+    if state not in {None, "UNAVAILABLE", "STOPPED"}:
+        raise ValueError("Initial deployment requires an undeployed app with no app operation in progress.")
+
+
 def preflight(args, project: dict, manifest: dict, clients) -> dict:
     app = clients.apps.get(args.app)
-    if _value(app, "name") != args.app or not _value(app, "service_principal_client_id"):
+    principal = _value(app, "service_principal_client_id")
+    if _value(app, "name") != args.app or not isinstance(principal, str) or not principal.strip():
         raise ValueError("The existing app must return its name and service principal client ID.")
     resources = _value(app, "resources", [])
     if not isinstance(resources, list) or any(not isinstance(item, dict) for item in resources):
@@ -137,13 +161,10 @@ def preflight(args, project: dict, manifest: dict, clients) -> dict:
     referenced = {entry["valueFrom"] for entry in manifest.get("env", []) if entry.get("valueFrom")}
     if missing or referenced - names:
         raise ValueError(f"Existing app is missing CPQ resources: {sorted(missing | (referenced - names))}")
-    active = _value(app, "active_deployment", {}) or {}
-    artifacts = _value(active, "deployment_artifacts", {}) or {}
-    prior_paths = {
-        _value(app, "default_source_code_path"), _value(app, "source_code_path"),
-        _value(active, "source_code_path"), _value(artifacts, "source_code_path"),
-    } - {None, ""}
-    if not prior_paths:
+    prior_paths = _previous_source_paths(app)
+    if getattr(args, "initial_deployment", False):
+        _validate_initial_deployment(app)
+    elif not prior_paths:
         raise ValueError("The existing app has no previous source path to record for rollback.")
     destination = PurePosixPath(args.workspace_path)
     if not str(destination).startswith("/Workspace/") or ".." in destination.parts:
@@ -162,7 +183,7 @@ def preflight(args, project: dict, manifest: dict, clients) -> dict:
     return app
 
 
-def _backup(app: dict, target: Path) -> dict:
+def _backup(app: dict, target: Path, *, initial_deployment: bool = False) -> dict:
     """Record immutable source locators and selectors; never fetch vault values."""
     keys = (
         "name", "id", "url", "description", "service_principal_client_id", "resources",
@@ -177,13 +198,15 @@ def _backup(app: dict, target: Path) -> dict:
         if _value(active, key) is not None
     }
     rollback = {"app": metadata, "active_deployment": previous}
+    if initial_deployment:
+        rollback.update(initial_deployment=True, rollback_available=False)
     (target / "rollback.json").write_text(json.dumps(rollback, indent=2) + "\n")
     return rollback
 
 
 def _wait_for_deploy_slot(
     apps, name: str, *, timeout_seconds: float = 600, poll_seconds: float = 5,
-    sleep=None, monotonic=None,
+    sleep=None, monotonic=None, initial_deployment: bool = False,
 ) -> dict:
     """Wait for both Apps deployment slots, including a restart's active rollout.
 
@@ -195,6 +218,8 @@ def _wait_for_deploy_slot(
     deadline = monotonic() + timeout_seconds
     while True:
         app = apps.get(name)
+        if initial_deployment:
+            _validate_initial_deployment(app)
         if _value(_value(app, "compute_status", {}) or {}, "state") != "ACTIVE":
             raise RuntimeError("The existing app compute is not ACTIVE; source was not deployed.")
         busy = any(
@@ -215,6 +240,7 @@ def run(args, *, clients=None, sync=None) -> dict[str, Any]:
     project, manifest = read_project(source)
     clients = clients or _clients(args.profile)
     app = preflight(args, project, manifest, clients)
+    initial_deployment = bool(getattr(args, "initial_deployment", False))
     plan = {
         "mode": "deploy" if args.deploy else "plan",
         "profile": args.profile,
@@ -226,6 +252,7 @@ def run(args, *, clients=None, sync=None) -> dict[str, Any]:
         "session_store": project["session_store"]["name"],
         "tracing_experiment": project["tracing"]["experiment_name"],
         "preserved_resources": sorted(item["name"] for item in _value(app, "resources", [])),
+        **({"initial_deployment": True, "rollback_available": False} if initial_deployment else {}),
     }
     if not args.deploy:
         return plan
@@ -236,10 +263,11 @@ def run(args, *, clients=None, sync=None) -> dict[str, Any]:
         raise ValueError("Use an artifacts directory outside the Git repository.")
     if args.artifacts_dir:
         artifacts.mkdir(parents=True, exist_ok=False)
-    _backup(app, artifacts)
+    _backup(app, artifacts, initial_deployment=initial_deployment)
     staged = artifacts / "source"
     stage_source(source, staged, {})
-    print(f"Rollback metadata: {artifacts / 'rollback.json'}", file=sys.stderr, flush=True)
+    metadata_label = "Initial deployment metadata (no previous source to roll back)" if initial_deployment else "Rollback metadata"
+    print(f"{metadata_label}: {artifacts / 'rollback.json'}", file=sys.stderr, flush=True)
     session = clients.sessions.reconcile(plan["session_store"])
     principal = _value(app, "service_principal_client_id")
     error = clients.sessions.grant(session.store_name, principal)
@@ -266,13 +294,15 @@ def run(args, *, clients=None, sync=None) -> dict[str, Any]:
     latest = clients.apps.get(args.app)
     if _value(latest, "service_principal_client_id") != principal:
         raise RuntimeError("The app identity changed during deployment preparation.")
+    if initial_deployment:
+        _validate_initial_deployment(latest)
     if _value(_value(latest, "compute_status", {}) or {}, "state") == "STOPPED":
         clients.apps.start_no_wait(args.app)
     if sync is None:
         sync = lambda command: subprocess.run(command, check=True, stdout=sys.stderr)
     sync(["databricks", "sync", str(staged), args.workspace_path, "--profile", args.profile])
     clients.apps.wait_for_active(args.app)
-    _wait_for_deploy_slot(clients.apps, args.app)
+    _wait_for_deploy_slot(clients.apps, args.app, initial_deployment=initial_deployment)
     deployment = clients.provider.get().workspace_client.apps.deploy(
         args.app, clients.deployment(args.workspace_path)
     ).response
@@ -296,6 +326,7 @@ def parse_args(argv=None):
     parser.add_argument("--source", default=str(Path(__file__).resolve().parents[1] / "app"))
     parser.add_argument("--artifacts-dir", help="New local directory for rollback metadata and staged source")
     parser.add_argument("--deploy", action="store_true", help="Provision and deploy; otherwise return a read-only plan")
+    parser.add_argument("--initial-deployment", action="store_true", help="Explicitly permit the first deployment of an existing app with no deployment records or previous source paths")
     return parser.parse_args(argv)
 
 

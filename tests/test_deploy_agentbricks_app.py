@@ -58,6 +58,7 @@ def _args(project, **changes):
         "source": str(project.source),
         "artifacts_dir": str(project.root / "artifacts"),
         "deploy": False,
+        "initial_deployment": False,
         **changes,
     })
 
@@ -160,6 +161,148 @@ class Clients:
         return SimpleNamespace(response=SimpleNamespace(as_dict=lambda: {
             "deployment_id": "new-deployment", "status": {"state": "IN_PROGRESS"}
         }))
+
+
+def _undeployed_clients(**kwargs):
+    clients = Clients(**kwargs)
+    clients.metadata.pop("active_deployment")
+    clients.metadata["app_status"] = {"state": "UNAVAILABLE", "message": "App has not been deployed yet."}
+    return clients
+
+
+def test_cli_requires_explicit_initial_deployment_opt_in():
+    required = ["--profile", "fixture", "--app", "existing-cpq", "--workspace-path", f"{WORKSPACE_FIXTURE_ROOT}/new-source"]
+    assert deployer.parse_args(required).initial_deployment is False
+    assert deployer.parse_args([*required, "--initial-deployment"]).initial_deployment is True
+
+
+def test_undeployed_app_without_opt_in_still_requires_rollback_source(project):
+    clients = _undeployed_clients()
+    with pytest.raises(ValueError, match="previous source path.*rollback"):
+        deployer.run(_args(project, deploy=True), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+    assert not (project.root / "artifacts").exists()
+
+
+def test_explicit_initial_plan_accepts_unavailable_undeployed_app_without_mutations(project):
+    clients = _undeployed_clients()
+    result = deployer.run(_args(project, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert result["initial_deployment"] is True
+    assert result["rollback_available"] is False
+    assert result["mode"] == "plan"
+    assert clients.events == ["app-get", "session-check", "session-probe"]
+    assert not (project.root / "artifacts").exists()
+
+
+@pytest.mark.parametrize("compute", ["ACTIVE", "STOPPED"])
+def test_explicit_initial_deploy_records_honest_metadata_and_preserves_resources(project, compute):
+    clients = _undeployed_clients(compute=compute)
+    original_resources = copy.deepcopy(clients.metadata["resources"])
+    result = deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    backup = json.loads(Path(result["rollback"]).read_text())
+    assert backup["initial_deployment"] is True
+    assert backup["rollback_available"] is False
+    assert backup["active_deployment"] == {}
+    assert "previous-deployment" not in json.dumps(backup)
+    assert "FAILED" not in json.dumps(backup)
+    assert clients.metadata["resources"] == original_resources
+    assert clients.events.count("deploy") == 1
+    assert result["deployment"]["deployment_id"] == "new-deployment"
+    assert ("start" in clients.events) is (compute == "STOPPED")
+    assert clients.events.index("session-probe") < clients.events.index("session-reconcile")
+
+
+@pytest.mark.parametrize("metadata", [
+    {"active_deployment": {"deployment_id": "existing", "status": {"state": "SUCCEEDED"}}},
+    {"active_deployment": {"deployment_id": "existing", "status": {"state": "FAILED"}}},
+    {"active_deployment": {"deployment_id": "existing", "status": {"state": "IN_PROGRESS"}}},
+    {"pending_deployment": {"deployment_id": "existing", "status": {"state": "SUCCEEDED"}}},
+    {"pending_deployment": {"deployment_id": "existing", "status": {"state": "FAILED"}}},
+    {"pending_deployment": {"deployment_id": "existing", "status": {"state": "IN_PROGRESS"}}},
+    {"default_source_code_path": f"{WORKSPACE_FIXTURE_ROOT}/previous-source"},
+    {"source_code_path": f"{WORKSPACE_FIXTURE_ROOT}/previous-source"},
+    {"active_deployment": {"deployment_artifacts": {"source_code_path": f"{WORKSPACE_FIXTURE_ROOT}/previous-snapshot"}}},
+])
+def test_initial_flag_never_bypasses_existing_deployment_or_source_history(project, metadata):
+    clients = _undeployed_clients()
+    clients.metadata.update(metadata)
+    with pytest.raises(ValueError, match="undeployed app.*no deployment records or previous source paths"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+    assert not (project.root / "artifacts").exists()
+
+
+@pytest.mark.parametrize("resource", sorted(deployer.REQUIRED_RESOURCES))
+def test_initial_deployment_still_requires_each_cpq_resource(project, resource):
+    clients = _undeployed_clients()
+    clients.metadata["resources"] = [item for item in clients.metadata["resources"] if item["name"] != resource]
+    with pytest.raises(ValueError, match="missing CPQ resources"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+    assert not (project.root / "artifacts").exists()
+
+
+@pytest.mark.parametrize("failure", ["session-check", "session-probe"])
+def test_initial_deployment_still_requires_sessions_and_session_read_access(project, failure):
+    clients = _undeployed_clients(fail=failure)
+    with pytest.raises(RuntimeError, match=f"failed {failure}"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert set(clients.events) <= {"app-get", "session-check", "session-probe"}
+    assert not (project.root / "artifacts").exists()
+
+
+@pytest.mark.parametrize("metadata", [
+    {"name": "different-app"}, {"service_principal_client_id": None},
+    {"service_principal_client_id": "  "}, {"service_principal_client_id": 123},
+])
+def test_initial_deployment_still_validates_app_identity(project, metadata):
+    clients = _undeployed_clients()
+    clients.metadata.update(metadata)
+    with pytest.raises(ValueError, match="name and service principal"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+
+
+@pytest.mark.parametrize("compute, app_state", [
+    ("STARTING", "UNAVAILABLE"), ("STOPPING", "UNAVAILABLE"),
+    ("ACTIVE", "STARTING"), ("ACTIVE", "RUNNING"),
+])
+def test_initial_deployment_rejects_in_progress_or_already_running_app_operations(project, compute, app_state):
+    clients = _undeployed_clients(compute=compute)
+    clients.metadata["app_status"] = {"state": app_state}
+    with pytest.raises(ValueError, match="operation.*in progress"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+    assert not (project.root / "artifacts").exists()
+
+
+@pytest.mark.parametrize("workspace_path", ["relative/source", "/Workspace/Shared/../source"])
+def test_initial_deployment_keeps_workspace_upload_path_validation(project, workspace_path):
+    clients = _undeployed_clients()
+    with pytest.raises(ValueError, match="absolute /Workspace"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True, workspace_path=workspace_path), clients=clients, sync=clients.sync)
+    assert clients.events == ["app-get"]
+
+
+@pytest.mark.parametrize("race_read", [2, 3])
+def test_initial_deployment_rechecks_no_deployment_appeared_during_preparation(project, race_read):
+    clients = _undeployed_clients()
+    original_get = clients.apps.get
+    reads = 0
+
+    def get(name):
+        nonlocal reads
+        reads += 1
+        app = original_get(name)
+        if reads >= race_read:
+            app["active_deployment"] = {"deployment_id": "concurrent-deployment", "status": {"state": "IN_PROGRESS"}}
+        return app
+
+    clients.apps.get = get
+    with pytest.raises(ValueError, match="undeployed app.*no deployment records"):
+        deployer.run(_args(project, deploy=True, initial_deployment=True), clients=clients, sync=clients.sync)
+    assert "deploy" not in clients.events
+    assert ("sync" in clients.events) is (race_read == 3)
 
 
 def test_default_plan_reads_only_and_keeps_original_identity(project):

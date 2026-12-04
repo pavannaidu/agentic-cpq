@@ -65,6 +65,18 @@ def workspace(cfg):
     )
 
 
+def shared_workspace(cfg):
+    ws = workspace(cfg)
+    tables = {}
+    for name, statement in zip(sync.projections(), sync.view_statements(cfg)):
+        tables[f"{cfg.catalog}.{cfg.raw_schema}.lb_{name}_history"] = history_metadata(name)
+        tables[f"{cfg.catalog}.{cfg.schema}.cpq_{name}_current"] = NS(
+            table_type="VIEW", view_definition=statement.split("\nAS ", 1)[1],
+        )
+    ws.tables.get.side_effect = lambda full_name: tables[full_name]
+    return ws, tables
+
+
 class Clock:
     def __init__(self):
         self.now = 0
@@ -128,6 +140,108 @@ def test_grants_cover_only_curated_views(tmp_path):
     assert not any("ALL TABLES" in statement or "CREATE" in statement for statement in statements)
 
 
+def test_shared_uc_schema_requires_opt_in_and_preserves_the_safe_projection_and_grant_contract(tmp_path):
+    cfg = options(tmp_path, raw_schema="assigned_demo", schema="ASSIGNED_DEMO")
+    with pytest.raises(ValueError, match="--allow-shared-uc-schema"):
+        sync.build_plan(cfg)
+    cfg = replace(cfg, allow_shared_uc_schema=True)
+    plan = sync.build_plan(cfg)
+    assert plan["allow_shared_uc_schema"] is True
+    assert plan["schema_sql"] == ["CREATE SCHEMA IF NOT EXISTS `catalog`.`assigned_demo`"]
+    assert len(plan["view_sql"]) == 6
+    assert all(statement.startswith("CREATE VIEW ") for statement in plan["view_sql"])
+    assert plan["source_sql"].count('CREATE TABLE IF NOT EXISTS "cpq_analytics".') == 6
+    grants = plan["grant_sql"]
+    assert len(grants) == 8
+    assert sum("GRANT SELECT ON TABLE" in statement for statement in grants) == 6
+    assert not any("_history" in statement or "ALL TABLES" in statement or "ALL PRIVILEGES" in statement for statement in grants)
+    assert {table["identifier"] for table in plan["genie_additions"]["data_sources"]["tables"]} == {
+        f"catalog.ASSIGNED_DEMO.cpq_{name}_current" for name in sync.PROJECTION_NAMES
+    }
+
+
+def test_shared_uc_schema_accepts_only_its_matching_histories_and_view_definitions(tmp_path):
+    cfg = options(tmp_path, raw_schema="assigned_demo", schema="assigned_demo", allow_shared_uc_schema=True)
+    ws, tables = shared_workspace(cfg)
+    # Harmless SQL formatting differences should not prevent repeat installation.
+    view = tables[f"{cfg.catalog}.{cfg.schema}.cpq_accounts_current"]
+    view.view_definition = "\n" + view.view_definition.replace("\n", "  ") + ";\n"
+    sync.validate_shared_uc_targets(ws, cfg, sync.existing_cdf_config(ws, cfg))
+    assert ws.tables.get.call_count == 12
+    ws.postgres.generate_database_credential.assert_not_called()
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("unowned_history", "matching native CDF"),
+    ("history_destination", "matching native CDF"),
+    ("history_view", "matching native CDF"),
+    ("history_columns", "missing required columns"),
+    ("view_table", "refusing to replace"),
+    ("view_query", "refusing to replace"),
+    ("extra_source", "reviewed projection sources"),
+])
+def test_shared_uc_collisions_fail_before_source_or_grant_changes(tmp_path, fault, match):
+    cfg = options(tmp_path, raw_schema="assigned_demo", schema="assigned_demo", allow_shared_uc_schema=True)
+    ws, tables = shared_workspace(cfg)
+    history = tables[f"{cfg.catalog}.{cfg.raw_schema}.lb_quote_workspaces_history"]
+    view = tables[f"{cfg.catalog}.{cfg.schema}.cpq_quote_workspaces_current"]
+    if fault == "unowned_history": ws.postgres.list_cdf_configs.return_value = []
+    if fault == "history_destination": ws.postgres.list_cdf_statuses.return_value[0].uc_table = "catalog.other.history"
+    if fault == "history_view": history.table_type = "VIEW"
+    if fault == "history_columns": history.columns = []
+    if fault == "view_table": view.table_type = "MANAGED"
+    if fault == "view_query": view.view_definition = "SELECT * FROM unrelated_private_table"
+    if fault == "extra_source": ws.postgres.list_cdf_statuses.return_value.append(NS(postgres_table="conversations"))
+    connect = Mock(side_effect=AssertionError("must not connect"))
+    with patch.object(sync, "execute_sql") as sql:
+        with pytest.raises(ValueError, match=match):
+            sync.apply_sync(cfg, ws, sync.build_plan(cfg), connect=connect)
+    sql.assert_not_called()
+    connect.assert_not_called()
+    ws.postgres.generate_database_credential.assert_not_called()
+    ws.api_client.do.assert_not_called()
+
+
+def test_shared_schema_creates_missing_views_without_replacement_and_repeats_safely(tmp_path):
+    cfg = options(tmp_path, raw_schema="assigned_demo", schema="assigned_demo", allow_shared_uc_schema=True)
+    ws, all_tables = shared_workspace(cfg)
+    tables = {}
+
+    class NotFound(Exception):
+        error_code = "NOT_FOUND"
+
+    def get(full_name):
+        if full_name not in tables:
+            raise NotFound(full_name)
+        return tables[full_name]
+
+    ws.tables.get.side_effect = get
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    plan = sync.build_plan(cfg)
+    executed = []
+
+    def sql(_workspace, _options, statement):
+        executed.append(statement)
+        for name, expected in zip(sync.projections(), plan["view_sql"]):
+            if statement == expected:
+                target = f"{cfg.catalog}.{cfg.schema}.cpq_{name}_current"
+                assert target not in tables
+                tables[target] = all_tables[target]
+
+    def histories_ready(*args):
+        tables.update({name: table for name, table in all_tables.items() if ".lb_" in name})
+
+    with patch.object(sync, "execute_sql", side_effect=sql), patch.object(sync, "wait_history_tables", side_effect=histories_ready):
+        sync.apply_sync(cfg, ws, plan, connect=Mock(return_value=connection))
+        assert sum(statement.startswith("CREATE VIEW ") for statement in executed) == 6
+        executed.clear()
+        sync.apply_sync(cfg, ws, plan, connect=Mock(return_value=connection))
+    assert not any(statement.startswith("CREATE VIEW ") or "CREATE OR REPLACE" in statement for statement in executed)
+    assert [statement for statement in executed if statement.startswith("GRANT")] == plan["grant_sql"]
+    assert all("_history" not in statement for statement in executed if statement.startswith("GRANT"))
+
+
 def test_genie_additions_preserve_existing_config_and_explain_boundaries(tmp_path):
     cfg = options(tmp_path)
     original = {"version": 2, "future": {"keep": True}, "data_sources": {"volumes": [{"path": "/Volumes/c/s/docs/"}],
@@ -170,11 +284,14 @@ def test_invalid_options_fail_before_remote_calls(tmp_path, overrides, match):
         sync.build_plan(options(tmp_path, **overrides))
 
 
-def test_default_cli_plan_runs_without_sdk_or_driver(tmp_path):
+@pytest.mark.parametrize("shared_schema", [False, True])
+def test_default_cli_plan_runs_without_sdk_or_driver(tmp_path, shared_schema):
     command = [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(BOOTSTRAP)!r}); import quote_lakehouse_sync as m; m.main(sys.argv[1:]); assert not any(n.startswith(('databricks', 'psycopg', 'pyspark')) for n in sys.modules)"]
-    cfg = options(tmp_path)
+    cfg = options(tmp_path, **({"raw_schema": "assigned_demo", "schema": "assigned_demo"} if shared_schema else {}))
     for key in ("profile", "endpoint", "database_resource", "database_name", "catalog", "raw_schema", "schema", "source_schema", "analytics_schema", "reference_schema", "warehouse_id", "genie_space_id", "app_client_id", "artifacts_dir"):
         command.extend(["--" + key.replace("_", "-"), str(getattr(cfg, key))])
+    if shared_schema:
+        command.append("--allow-shared-uc-schema")
     result = subprocess.run(command, capture_output=True, text=True, check=True)
     assert json.loads(result.stdout)["remote_changes"] is False
     assert {file.name for file in tmp_path.iterdir()} == {"source_setup.sql", "lakehouse_setup.sql", "view_grants.sql", "genie_additions.json", "plan.json"}

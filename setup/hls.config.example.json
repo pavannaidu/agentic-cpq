@@ -1,0 +1,21 @@
+{
+  "profile": "HLS",
+  "workspace_user": "demo.presenter@example.invalid",
+  "catalog": "hls_medtech",
+  "schema": "agentic_cpq",
+  "app_name": "agentic-cpq",
+  "warehouse_id": "REPLACE_WITH_EXISTING_WAREHOUSE_ID",
+  "postgres_branch": "projects/agentic-cpq/branches/production",
+  "postgres_database": "projects/agentic-cpq/branches/production/databases/replace-with-database-id",
+  "database_name": "databricks_postgres",
+  "postgres_endpoint": "projects/agentic-cpq/branches/production/endpoints/primary",
+  "genie_space_id": "",
+  "trace_experiment_id": "",
+  "trace_experiment_name": "",
+  "secret_scope": "agentic-cpq-signing",
+  "secret_key": "quote-confirmation",
+  "manager_emails": "demo.presenter@example.invalid",
+  "vp_emails": "demo.presenter@example.invalid",
+  "quote_model": "databricks-gpt-5-6-terra",
+  "followup_model": "databricks-gpt-5-6-luna"
+}

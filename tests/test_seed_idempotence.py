@@ -36,6 +36,8 @@ def seeded(monkeypatch, tmp_path):
             self.write_mode = None
 
         def mode(self, value):
+            if value == "errorifexists":
+                raise RuntimeError("[UNSUPPORTED_OPERATION] errorifexists is not supported.")
             self.write_mode = value
             return self
 
@@ -43,14 +45,28 @@ def seeded(monkeypatch, tmp_path):
             return self
 
         def saveAsTable(self, name):
-            if self.write_mode == "errorifexists" and name in spark.tables:
-                raise FileExistsError(name)
             spark.writes.append((name, self.write_mode))
             spark.tables[name] = self.rows
+
+        def writeTo(self, name):
+            self.target_table = name
+            return self
+
+        def using(self, provider):
+            self.provider = provider
+            return self
+
+        def create(self):
+            if self.target_table in spark.tables:
+                raise FileExistsError(self.target_table)
+            spark.providers.append(self.provider)
+            spark.writes.append((self.target_table, "create"))
+            spark.tables[self.target_table] = self.rows
 
     class Spark:
         def __init__(self):
             self.tables, self.statements, self.writes, self.create_calls = {}, [], [], []
+            self.providers = []
             self.catalog = SimpleNamespace(tableExists=lambda name: name in self.tables)
 
         def sql(self, statement):
@@ -105,6 +121,13 @@ def test_second_run_preserves_custom_reference_rows_prices_quotes_and_guidance(s
     assert not any("ALTER TABLE" in statement for statement in seeded.spark.statements)
 
 
+def test_fresh_serverless_seed_uses_atomic_delta_create_without_unsupported_v1_mode(seeded):
+    seeded.seed.main()
+    assert seeded.spark.writes
+    assert all(mode == "create" for _, mode in seeded.spark.writes)
+    assert seeded.spark.providers == ["delta"] * len(seeded.spark.writes)
+
+
 def test_partial_install_creates_only_missing_table_and_keeps_other_data(seeded):
     seeded.seed.main()
     missing = "`catalog`.`demo`.`products`"
@@ -114,7 +137,7 @@ def test_partial_install_creates_only_missing_table_and_keeps_other_data(seeded)
 
     seeded.seed.main()
 
-    assert seeded.spark.writes == [(missing, "errorifexists")]
+    assert seeded.spark.writes == [(missing, "create")]
     assert {name: rows for name, rows in seeded.spark.tables.items() if name != missing} == before
 
 

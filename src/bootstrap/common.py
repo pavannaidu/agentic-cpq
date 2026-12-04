@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Mapping
 
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
+from databricks.sdk.errors import DatabricksError
 from pyspark.dbutils import DBUtils
 from pyspark.sql import SparkSession
 
@@ -20,12 +20,21 @@ def get_dbutils(spark: SparkSession) -> DBUtils:
     return DBUtils(spark)
 
 
-def get_workspace_context(spark: SparkSession) -> tuple[str, str]:
-    dbutils = get_dbutils(spark)
-    context = dbutils.notebook.entry_point.getDbutils().notebook().getContext()
-    host = context.apiUrl().get().rstrip("/")
-    token = context.apiToken().get()
-    return host, token
+def get_workspace_context(spark: SparkSession, *, timeout_seconds: int = 90) -> WorkspaceClient:
+    """Use unified runtime authentication on classic and serverless compute.
+
+    Spark remains an argument for bootstrap-call compatibility. The SDK resolves
+    the workspace and refreshable credentials without a notebook JVM context or
+    exposing a bearer token to callers.
+    """
+    if timeout_seconds <= 0:
+        raise ValueError("The workspace API timeout must be positive.")
+    return WorkspaceClient(config=Config(
+        http_timeout_seconds=timeout_seconds,
+        retry_timeout_seconds=timeout_seconds,
+        product="agentic-cpq-demo-bootstrap",
+        product_version="1.0",
+    ))
 
 
 def call_api(
@@ -36,28 +45,18 @@ def call_api(
     query: dict[str, str] | None = None,
     timeout_seconds: int = 90,
 ) -> dict[str, Any]:
-    host, token = get_workspace_context(spark)
-    url = f"{host}{path}"
-    if query:
-        url = f"{url}?{urllib.parse.urlencode(query)}"
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "agentic-cpq-demo-bootstrap/1.0",
-        },
-    )
+    workspace = get_workspace_context(spark, timeout_seconds=timeout_seconds)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            body = response.read().decode("utf-8")
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8")
-        raise RuntimeError(f"{method} {path} failed with {exc.code}: {body}") from exc
+        response = workspace.api_client.do(
+            method=method,
+            path=path,
+            body=payload,
+            query=query,
+            headers={"Content-Type": "application/json"},
+        )
+        return {} if response is None else response
+    except DatabricksError as exc:
+        raise RuntimeError(f"{method} {path} failed: {exc}") from exc
 
 
 def write_volume_json(spark: SparkSession, path: str, payload: dict[str, Any]) -> None:

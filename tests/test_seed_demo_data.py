@@ -31,7 +31,9 @@ def test_fresh_seed_preserves_unverified_nullable_accounts_without_inference(mon
             self.rows, self.schema = copy.deepcopy(rows), schema
             self.write = self
 
-        def mode(self, _mode):
+        def mode(self, mode):
+            if mode == "errorifexists":
+                raise RuntimeError("[UNSUPPORTED_OPERATION] errorifexists is not supported.")
             return self
 
         def option(self, *_args):
@@ -39,6 +41,19 @@ def test_fresh_seed_preserves_unverified_nullable_accounts_without_inference(mon
 
         def saveAsTable(self, name):
             spark.tables[name] = self
+
+        def writeTo(self, name):
+            self.target_table = name
+            return self
+
+        def using(self, provider):
+            assert provider == "delta"
+            return self
+
+        def create(self):
+            if self.target_table in spark.tables:
+                raise FileExistsError(self.target_table)
+            spark.tables[self.target_table] = self
 
     class Spark:
         def __init__(self):

@@ -138,10 +138,13 @@ def main() -> None:
         dataframe = spark.createDataFrame(
             keyed_rows, schema=ACCOUNTS_SCHEMA if table_name == "accounts" else None,
         )
-        writer = dataframe.write.mode("overwrite" if reset else "errorifexists")
         if reset:
-            writer = writer.option("overwriteSchema", "true")
-        writer.saveAsTable(fq)
+            dataframe.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(fq)
+        else:
+            # Spark Connect/serverless does not support the V1 errorifexists
+            # mode. V2 create remains atomic: a concurrent creator wins without
+            # its table being replaced or silently appended to.
+            dataframe.writeTo(fq).using("delta").create()
         _ensure_primary_key(spark, fq, table_name)
         seeded_tables.append(table_name)
 
