@@ -23,6 +23,10 @@ Open **About Agentic CPQ → Open Genie space** to inspect the underlying Genie 
 
 Pricing, approval routing and revision checks run in the backend. Commercial changes invalidate prior approval. Supporting details vary by response, so sellers should verify the assistant’s advice.
 
+## Demo walkthrough
+
+Use the [five-minute presenter guide](enablement/demo-script.md) for prompts and a walkthrough of quote creation, edits, review, approval, PDF generation, History and workspace settings.
+
 ## How it works
 
 One Databricks App hosts the React interface, FastAPI APIs and OpenAI Agents SDK agents through Agent Bricks. A quote manager delegates to a quote specialist. Genie provides governed account evidence, while Lakebase supports catalog lookup and persistent quote state. Native Lakebase Change Data Feed makes curated quote data available to the same Genie Agent through Unity Catalog. Confirmations check the current draft version before applying changes.
