@@ -4,7 +4,8 @@ import argparse
 import json
 import sys
 
-from common import get_spark, grant_permission, guidance_volume_path, runtime_file_path
+from common import get_spark, get_workspace_context, grant_permission, guidance_volume_path, runtime_file_path
+from uc_permissions import has_effective_privilege
 
 SCRIPT_FILE = runtime_file_path(globals())
 SHARED_ROOT = SCRIPT_FILE.parents[1] / "shared"
@@ -33,13 +34,16 @@ def _grant_uc_permissions(
     guidance_volume: str,
     principal: str,
 ) -> None:
-    spark.sql(f"GRANT USE CATALOG ON CATALOG `{catalog}` TO `{principal}`")
-    spark.sql(f"GRANT USE SCHEMA ON SCHEMA `{catalog}`.`{schema}` TO `{principal}`")
-    for table_name in TABLE_NAMES:
-        spark.sql(f"GRANT SELECT ON TABLE `{catalog}`.`{schema}`.`{table_name}` TO `{principal}`")
-    spark.sql(
-        f"GRANT READ VOLUME ON VOLUME `{catalog}`.`{schema}`.`{guidance_volume}` TO `{principal}`"
-    )
+    workspace = get_workspace_context(spark)
+    grants = [
+        ("catalog", catalog, "USE_CATALOG", f"GRANT USE CATALOG ON CATALOG `{catalog}` TO `{principal}`"),
+        ("schema", f"{catalog}.{schema}", "USE_SCHEMA", f"GRANT USE SCHEMA ON SCHEMA `{catalog}`.`{schema}` TO `{principal}`"),
+        *[("table", f"{catalog}.{schema}.{table_name}", "SELECT", f"GRANT SELECT ON TABLE `{catalog}`.`{schema}`.`{table_name}` TO `{principal}`") for table_name in TABLE_NAMES],
+        ("volume", f"{catalog}.{schema}.{guidance_volume}", "READ_VOLUME", f"GRANT READ VOLUME ON VOLUME `{catalog}`.`{schema}`.`{guidance_volume}` TO `{principal}`"),
+    ]
+    for securable_type, full_name, privilege, statement in grants:
+        if not has_effective_privilege(workspace, securable_type=securable_type, full_name=full_name, principal=principal, privilege=privilege):
+            spark.sql(statement)
 
 
 def main() -> None:

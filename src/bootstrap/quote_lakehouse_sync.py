@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from genie_config import merge_genie_serialized_space
+from uc_permissions import has_effective_privilege
 
 
 PROJECTION_NAMES = (
@@ -535,8 +536,14 @@ def apply_sync(options: SyncOptions, workspace: Any, plan: dict[str, Any], *, co
     for example in plan["genie_additions"]["instructions"]["example_question_sqls"]:
         for statement in example["sql"]:
             execute_sql(workspace, options, "EXPLAIN " + statement)
-    for statement in plan["grant_sql"]:
-        execute_sql(workspace, options, statement)
+    grant_targets = [
+        ("catalog", options.catalog, "USE_CATALOG"),
+        ("schema", f"{options.catalog}.{options.schema}", "USE_SCHEMA"),
+        *[("table", f"{options.catalog}.{options.schema}.cpq_{name}_current", "SELECT") for name in PROJECTION_NAMES],
+    ]
+    for (securable_type, full_name, privilege), statement in zip(grant_targets, plan["grant_sql"], strict=True):
+        if not has_effective_privilege(workspace, securable_type=securable_type, full_name=full_name, principal=options.app_client_id, privilege=privilege):
+            execute_sql(workspace, options, statement)
     if genie_changed:
         print("Extending the existing Genie configuration with ETag protection…", flush=True)
         workspace.api_client.do(

@@ -62,6 +62,7 @@ def workspace(cfg):
         current_user=NS(me=Mock(return_value=NS(user_name="installer@example.com"))),
         tables=NS(get=Mock(side_effect=lambda full_name: history_metadata(full_name.rsplit(".lb_", 1)[1].removesuffix("_history")))),
         api_client=NS(do=Mock()),
+        grants=NS(get_effective=Mock(return_value=NS(privilege_assignments=[], next_page_token=None))),
     )
 
 
@@ -436,3 +437,54 @@ def test_schema_privilege_error_occurs_before_source_connection(tmp_path):
             sync.apply_sync(cfg, ws, sync.build_plan(cfg), connect=connect)
     connect.assert_not_called()
     ws.postgres.generate_database_credential.assert_not_called()
+
+
+def test_apply_skips_only_proven_inherited_app_grants_and_keeps_reviewed_sql_plan(tmp_path):
+    cfg = options(tmp_path)
+    ws = workspace(cfg)
+    plan = sync.build_plan(cfg)
+    reviewed_grants = list(plan["grant_sql"])
+    ws.grants.get_effective.return_value = NS(privilege_assignments=[NS(principal="account users", privileges=[
+        NS(privilege=privilege, inherited_from_name=cfg.catalog, inherited_from_type="CATALOG")
+        for privilege in ("USE_CATALOG", "USE_SCHEMA", "SELECT")
+    ])])
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    with patch.object(sync, "execute_sql") as execute, patch.object(sync, "wait_history_tables"):
+        sync.apply_sync(cfg, ws, plan, connect=Mock(return_value=connection))
+    assert not any(call.args[2].startswith("GRANT") for call in execute.call_args_list)
+    assert plan["grant_sql"] == reviewed_grants == sync.grant_statements(cfg)
+    assert ws.grants.get_effective.call_count == 8
+    assert all(call.kwargs["principal"] == cfg.app_client_id for call in ws.grants.get_effective.call_args_list)
+
+
+def test_apply_executes_exact_missing_view_grant_after_effective_permission_check(tmp_path):
+    cfg = options(tmp_path)
+    ws = workspace(cfg)
+    plan = sync.build_plan(cfg)
+    missing = f"{cfg.catalog}.{cfg.schema}.cpq_accounts_current"
+
+    def effective(**kwargs):
+        privileges = [] if kwargs["full_name"] == missing else [NS(privilege="ALL_PRIVILEGES")]
+        return NS(privilege_assignments=[NS(principal="account users", privileges=privileges)])
+
+    ws.grants.get_effective.side_effect = effective
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    with patch.object(sync, "execute_sql") as execute, patch.object(sync, "wait_history_tables"):
+        sync.apply_sync(cfg, ws, plan, connect=Mock(return_value=connection))
+    granted = [call.args[2] for call in execute.call_args_list if call.args[2].startswith("GRANT")]
+    assert granted == [plan["grant_sql"][-1]]
+
+
+def test_apply_permission_inspection_failure_aborts_grants_and_genie_patch(tmp_path):
+    cfg = options(tmp_path)
+    ws = workspace(cfg)
+    ws.grants.get_effective.side_effect = PermissionError("cannot inspect grants")
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    with patch.object(sync, "execute_sql") as execute, patch.object(sync, "wait_history_tables"):
+        with pytest.raises(RuntimeError, match="Cannot inspect effective USE_CATALOG"):
+            sync.apply_sync(cfg, ws, sync.build_plan(cfg), connect=Mock(return_value=connection))
+    assert not any(call.args[2].startswith("GRANT") for call in execute.call_args_list)
+    ws.api_client.do.assert_not_called()
