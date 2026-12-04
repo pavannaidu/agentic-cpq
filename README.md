@@ -29,10 +29,6 @@ One Databricks App hosts the React interface, FastAPI APIs and OpenAI Agents SDK
 
 See the [architecture overview](docs/architecture.md) for the agent and data flow.
 
-## Demo walkthrough
-
-Use the [five-minute presenter script](enablement/demo-script.md) to compose, edit, approve and review a quote. Watch the [40-second screenshot walkthrough](enablement/agentic-cpq-walkthrough.mp4) for the captured workflow; it is a captioned sequence of genuine application screenshots, with no live interaction or audio. [Video notes](enablement/README.md) describe the scenes and crops.
-
 ## Get started
 
 For a fresh installation, follow the [setup and teardown lifecycle](setup/README.md). It uses existing Databricks platform prerequisites and creates an isolated demo namespace. Setup preserves existing reference data and quotes; fixture replacement requires the seed script's explicit `--reset-demo-data` option. The [setup guide](docs/setup.md) covers resource bindings, local development and updates to an existing deployment.
