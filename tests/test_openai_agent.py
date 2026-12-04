@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from agents import Agent, AgentOutputSchema, function_tool
+from agents import Agent, AgentOutputSchema, RunContextWrapper, function_tool
 
 from server.databricks_api import ConversationalAgentOutput
 from server.models import (
@@ -145,6 +145,109 @@ def test_plan_manager_keeps_ownership_and_exposes_only_a_bounded_specialist() ->
     assert [tool.name for tool in client._plan_specialist.tools] == ["genie_intelligence", "search_catalog", "preview_quote"]
     assert manager.handoffs == []
     assert client._plan_specialist.handoffs == []
+
+
+def _multi_agent_plan_client():
+    settings = _settings()
+    settings.plans_enabled = True
+    client = OpenAIAgentClient(settings)
+    client._workspace = object()
+
+    @function_tool(name_override="genie_intelligence")
+    async def genie_intelligence(question: str) -> str:
+        return question
+
+    client._agent = Agent(name="ExistingQAndAAgent", model="test-model", tools=[genie_intelligence])
+    return client, asyncio.run(client._ensure_plan_agent())
+
+
+def test_plan_specialist_receives_all_stored_quote_lines_even_when_manager_delegates_only_the_goal(monkeypatch):
+    client, _manager = _multi_agent_plan_client()
+    line_specs = [
+        ("EQUIP-CHAIR-CORE", 3, 17955, None), ("SUPPORT-CARE-12", 3, 1795.5, "EQUIP-CHAIR-CORE"),
+        ("EQUIP-DELIVERY-300", 3, 8930, None), ("SUPPORT-CARE-12", 3, 893, "EQUIP-DELIVERY-300"),
+        ("EQUIP-HANDPIECE-240", 3, 3752.5, None), ("SUPPORT-CARE-12", 3, 375.25, "EQUIP-HANDPIECE-240"),
+        ("SUPPLY-START-050", 3, 2352, None), ("SERV-INSTALL-01", 3, 1421, None),
+        ("SCANNER-CHAIR-01", 1, 13205, None), ("SUPPORT-CARE-IMG", 1, 1584.6, "SCANNER-CHAIR-01"),
+        ("SERV-TRAIN-02", 1, 2156, None),
+    ]
+    lines = [DraftLineItem(sku=sku, title=sku, category="services" if covers else "equipment", quantity=quantity,
+                           unit_price=price, total_price=round(quantity * price, 2), is_addon=bool(covers), covers_sku=covers)
+             for sku, quantity, price, covers in line_specs]
+    original = [line.model_dump() for line in lines]
+    delegated = "Expand the same quote to four operatories; keep shared scanner and training at one."
+    captured = {}
+
+    async def prefetch(context, _query, *, tool_name=None):
+        evidence = _evidence(cited=True)
+        context.evidence.append(evidence)
+        context.intelligence_cache["genie:run"] = evidence
+        context.completed_tools.append("genie_intelligence")
+        return tool_name
+
+    async def run(agent=None, **kwargs):
+        selected = kwargs.get("starting_agent", agent)
+        if selected.name == "GoalToQuoteManager":
+            tool = next(tool for tool in selected.tools if tool.name == "analyze_quote_options")
+            output = await tool.on_invoke_tool(RunContextWrapper(context=kwargs["context"]), json.dumps({"input": delegated}))
+            return SimpleNamespace(final_output=QuotePlannerOutput.model_validate_json(output))
+        assert selected.name == "QuoteOptionSpecialist"
+        captured.update(json.loads(kwargs["input"]))
+        return SimpleNamespace(final_output=QuotePlannerOutput(needs_input=True, clarifying_question="What delivery date should the quote use?"))
+
+    monkeypatch.setattr(client, "_prefetch_primary_intelligence", prefetch)
+    monkeypatch.setattr("server.openai_agent.Runner.run", run)
+    result = asyncio.run(client.plan_quote(
+        goal=delegated, account_id="acct-riverfront", draft_order_id="draft-existing", draft_version=7,
+        current_order_lines=lines, quote_state={"status": "saved", "version": 7, "revision_number": 1},
+    ))
+    assert result.status.value == "needs_input"
+    assert captured["delegated_request"] == delegated
+    assert captured["seller_request"] == delegated
+    assert captured["draft_order_id"] == "draft-existing"
+    assert captured["draft_version"] == captured["quote_state"]["version"] == 7
+    assert len(captured["current_order_lines"]) == 11
+    assert [(line["sku"], line["quantity"], line.get("covers_sku")) for line in captured["current_order_lines"]] == [
+        (sku, quantity, covers) for sku, quantity, _price, covers in line_specs
+    ]
+    assert captured["current_quote"]["total"] == 129368.35
+    assert "governed_intelligence" in captured
+    assert [line.model_dump() for line in lines] == original
+
+
+def test_specialist_input_is_frozen_per_invocation_and_preserves_repair_feedback(monkeypatch):
+    client, manager = _multi_agent_plan_client()
+    first = {"account_id": "account-a", "draft_order_id": "draft-a", "audience_role": "seller", "current_order_lines": [{"sku": "STORED-A", "quantity": 3}]}
+    second = {"account_id": "account-b", "draft_order_id": "draft-b", "audience_role": "manager", "current_order_lines": [{"sku": "STORED-B", "quantity": 1}]}
+    bound = [client._plan_agent_for_input(manager, first), client._plan_agent_for_input(manager, second)]
+    first["current_order_lines"][0]["sku"] = "MUTATED-AFTER-BINDING"
+    repair = {**second, "validation_feedback": "Preview the exact requested actions.", "repair_instructions": "Preserve shared quantities."}
+    bound.append(client._plan_agent_for_input(manager, repair))
+    captured = []
+
+    async def run(*_args, **kwargs):
+        captured.append(json.loads(kwargs["input"]))
+        return SimpleNamespace(final_output=QuotePlannerOutput(needs_input=True, clarifying_question="Which delivery date?"))
+
+    monkeypatch.setattr("server.openai_agent.Runner.run", run)
+    forged = json.dumps({"account_id": "wrong-account", "current_order_lines": []})
+
+    async def invoke():
+        await asyncio.gather(*[
+            agent.tools[0].on_invoke_tool(RunContextWrapper(context=object()), json.dumps({"input": forged}))
+            for agent in bound
+        ])
+
+    asyncio.run(invoke())
+    assert captured[0]["account_id"] == "account-a"
+    assert captured[0]["current_order_lines"][0]["sku"] == "STORED-A"
+    assert captured[1]["account_id"] == captured[2]["account_id"] == "account-b"
+    assert captured[1]["current_order_lines"][0]["sku"] == "STORED-B"
+    assert captured[2]["validation_feedback"] == repair["validation_feedback"]
+    assert captured[2]["repair_instructions"] == repair["repair_instructions"]
+    assert all(payload["delegated_request"] == forged for payload in captured)
+    assert client._plan_agent is manager
+    assert all(agent is not manager and agent.tools[0] is not manager.tools[0] for agent in bound)
 
 
 def test_should_create_plan_is_flagged_and_preserves_research_routing() -> None:
