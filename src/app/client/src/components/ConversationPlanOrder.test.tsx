@@ -47,7 +47,7 @@ function answer(id: string, content: string, createdAt: string): ConversationMes
   return { id, role: "assistant", kind: "answer", content, createdAt };
 }
 
-function renderPanel(messages: ConversationMessage[], activePlan = plan(), options: { busy?: boolean; planOriginMessageId?: string; onCancel?: () => void } = {}) {
+function renderPanel(messages: ConversationMessage[], activePlan = plan(), options: { busy?: boolean; planOriginMessageId?: string; onCancel?: () => void; onUndo?: () => Promise<void> } = {}) {
   return render(
     <TooltipProvider>
       <CopilotPanel
@@ -63,6 +63,8 @@ function renderPanel(messages: ConversationMessage[], activePlan = plan(), optio
         onCancel={options.onCancel ?? vi.fn()}
         onApply={vi.fn(async () => undefined)}
         onEvidence={vi.fn()}
+        undoAvailable={Boolean(options.onUndo)}
+        onUndo={options.onUndo}
       />
     </TooltipProvider>,
   );
@@ -90,6 +92,13 @@ afterAll(() => {
 });
 
 describe("quote plans in the conversation", () => {
+  it("keeps Undo inside the applied proposal instead of a standalone conversation row", () => {
+    renderPanel([user("request", GOAL, "2026-12-02T18:00:00Z")], plan(), { onUndo: vi.fn(async () => undefined) });
+    const card = screen.getByLabelText("Quote plan review").querySelector(".recommendation-card");
+    expect(card).not.toBeNull();
+    expect(within(card! as HTMLElement).getByRole("button", { name: "Undo" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(1);
+  });
   it("keeps the applied quote result before a live follow-up and its answer", () => {
     renderPanel([
       user("request", GOAL, "2026-12-02T18:00:00Z"),

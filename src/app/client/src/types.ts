@@ -399,7 +399,7 @@ export interface ThreadListPage {
   next_before_id: string | null;
 }
 
-export type ConversationMessage = { createdAt?: string } & (
+export type ConversationMessage = { createdAt?: string; clientId?: string } & (
   | { id: string; role: "user"; kind: "text"; content: string; authorEmail?: string | null; authorName?: string | null; authorRole?: string | null }
   | { id: string; role: "assistant"; kind: "answer"; content: string; evidence?: Evidence; error?: boolean }
   | { id: string; role: "assistant"; kind: "recommendation"; recommendation: Recommendation; evidence: Evidence; applied?: boolean }

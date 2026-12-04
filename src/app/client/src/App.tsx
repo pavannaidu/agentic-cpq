@@ -43,6 +43,7 @@ import {
 } from "./domain";
 import { useCompactLayout } from "./hooks/useCompactLayout";
 import { quoteRequestIntent } from "./quoteRequestIntent";
+import { mergeConversationMessages, quotePlanPlacement, quotePlanResponse } from "./conversationTimeline";
 import type {
   AgentStage,
   Account,
@@ -269,11 +270,7 @@ export default function App() {
       try {
         const [page, plan] = await Promise.all([api.thread(draftId, selectedThreadId, role), api.activePlan(draftId, role, selectedThreadId)]);
         if (stopped || scope !== draftScopeRef.current || planRequest !== planLoadRef.current || currentWorkspaceRef.current.busy) return;
-        setMessages((current) => {
-          const known = new Map(current.map((message) => [message.id, message]));
-          for (const message of threadConversationMessages(page.messages)) known.set(message.id, message);
-          return [...known.values()];
-        });
+        setMessages((current) => mergeConversationMessages(current, threadConversationMessages(page.messages)));
         setThreads((current) => mergeThreads(current, [page.thread]));
         setActivePlan(plan ? sanitizeQuotePlanForRole(plan, role) : null);
         setDraft((current) => current?.draft_order_id === draftId ? { ...current, has_active_plan: page.has_active_plan ?? current.has_active_plan, active_plan_thread_id: page.active_plan_thread_id === undefined ? current.active_plan_thread_id : page.active_plan_thread_id } : current);
@@ -882,6 +879,24 @@ export default function App() {
     }
   };
 
+  const receiveQuotePlan = (plan: QuotePlan, originMessageId: string) => {
+    planMessageAnchorsRef.current.set(plan.plan_id, originMessageId);
+    setActivePlan(sanitizeQuotePlanForRole(plan, role));
+    const content = quotePlanResponse(plan);
+    if (!content) return;
+    // The current plan card replaces this summary visually. Keep the turn in
+    // history so it remains when another proposal replaces the current card.
+    const id = `plan-response-${plan.plan_id}-${originMessageId}`;
+    setMessages((current) => {
+      const existing = current.find((message) => message.id === id);
+      if (existing) return current.map((message) => message.id === id ? { ...message, content } : message);
+      const placement = quotePlanPlacement(current, plan, originMessageId);
+      if (placement.redundantMessageId) return current;
+      const response: ConversationMessage = { id, role: "assistant", kind: "answer", content, createdAt: new Date().toISOString() };
+      return [...current.slice(0, placement.index), response, ...current.slice(placement.index)];
+    });
+  };
+
   const submitPrompt = async (prompt: string) => {
     if (!draft || busy || controllerRef.current) return;
     const userMessage: ConversationMessage = { id: makeId("user"), role: "user", kind: "text", content: prompt, authorEmail: user?.email, authorName: user?.username, authorRole: role, createdAt: new Date().toISOString() };
@@ -937,8 +952,7 @@ export default function App() {
           conversation_thread_id: selectedThreadId,
         });
         if (scope !== draftScopeRef.current || controller.signal.aborted) return;
-        planMessageAnchorsRef.current.set(resumed.plan_id, userMessage.id);
-        setActivePlan(sanitizeQuotePlanForRole(resumed, role));
+        receiveQuotePlan(resumed, userMessage.id);
         if ((compact && mobileTab !== "copilot") || (!compact && !assistantOpen)) setCopilotUnread(true);
         return;
       }
@@ -964,8 +978,7 @@ export default function App() {
         if (event.event === "stage") {
           setStages((current) => updateStages(current, event.data));
         } else if (event.event === "plan") {
-          planMessageAnchorsRef.current.set(event.data.plan_id, userMessage.id);
-          setActivePlan(sanitizeQuotePlanForRole(event.data, role));
+          receiveQuotePlan(event.data, userMessage.id);
           if ((compact && mobileTab !== "copilot") || (!compact && !assistantOpen)) setCopilotUnread(true);
           received = true;
         } else if (event.event === "recommendation") {
@@ -984,8 +997,7 @@ export default function App() {
         const result = await api.agentQuery(request, controller.signal);
         if (scope !== draftScopeRef.current || controller.signal.aborted) return;
         if (isQuotePlan(result)) {
-          planMessageAnchorsRef.current.set(result.plan_id, userMessage.id);
-          setActivePlan(sanitizeQuotePlanForRole(result, role));
+          receiveQuotePlan(result, userMessage.id);
           if ((compact && mobileTab !== "copilot") || (!compact && !assistantOpen)) setCopilotUnread(true);
         }
         else if (isRecommendation(result)) appendRecommendation(result);
@@ -1401,7 +1413,6 @@ export default function App() {
           role={role}
           onOpenChange={setHistoryOpen}
           onLoadDraft={requestHistoricalDraft}
-          onDraftUpdated={handleSalesUpdated}
         />
         <EvidencePanel open={evidenceOpen} compact={compact} evidence={selectedEvidence} onOpenChange={setEvidenceOpen} />
         {user?.can_manage && (

@@ -50,7 +50,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, quotePdfUrl } from "../api";
 import { currency, historyDiff, sanitizeDraftForRole } from "../domain";
 import type { Account, ApprovalRequestItem, DraftOrder, HistoryItem, QuoteDiff, ViewRole } from "../types";
-import { ApprovalPanel, approvalLabel } from "./ApprovalPanel";
+import { approvalLabel } from "./ApprovalPanel";
 import { customerStatusLabel } from "./QuoteOutcomePanel";
 
 interface HistoryPanelProps {
@@ -61,10 +61,9 @@ interface HistoryPanelProps {
   role: ViewRole;
   onOpenChange: (open: boolean) => void;
   onLoadDraft: (draft: DraftOrder) => Promise<void>;
-  onDraftUpdated?: (draft: DraftOrder) => void;
 }
 
-export function HistoryPanel({ open, compact, account, currentDraft, role, onOpenChange, onLoadDraft, onDraftUpdated }: HistoryPanelProps) {
+export function HistoryPanel({ open, compact, account, currentDraft, role, onOpenChange, onLoadDraft }: HistoryPanelProps) {
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [selected, setSelected] = useState<DraftOrder | null>(null);
   const [loading, setLoading] = useState(false);
@@ -142,19 +141,15 @@ export function HistoryPanel({ open, compact, account, currentDraft, role, onOpe
     finally { setSelectedLoadingId(null); }
   };
 
-  const updateSelected = (updated: DraftOrder) => {
-    const safe = sanitizeDraftForRole(updated, role);
-    setSelected(safe);
-    if (currentDraft?.draft_order_id === safe.draft_order_id) onDraftUpdated?.(safe);
-    if (mode === "approvals") void loadRequests(); else void loadHistory();
-  };
-
   const loadSelected = async () => {
     if (!selected) return;
     setWorkingId(selected.draft_order_id);
+    setError("");
     try {
       await onLoadDraft(selected);
       onOpenChange(false);
+    } catch (cause) {
+      setError(publicError(cause, "The selected quote could not be opened."));
     } finally {
       setWorkingId(null);
     }
@@ -188,9 +183,10 @@ export function HistoryPanel({ open, compact, account, currentDraft, role, onOpe
       {loading ? <div className="history-skeleton"><Skeleton /><Skeleton /></div> : requests.length === 0 ? <Empty><EmptyHeader><EmptyMedia variant="icon"><FileClock aria-hidden="true" /></EmptyMedia><EmptyTitle>No pending approvals</EmptyTitle><EmptyDescription>New requests for your authorized approval role will appear here.</EmptyDescription></EmptyHeader></Empty> : <ItemGroup className="history-list">{requests.map((request) => <Item key={request.request_id} variant={selectedRequest?.request_id === request.request_id ? "muted" : "outline"}>
         <ItemContent><ItemTitle><button type="button" disabled={selectedLoadingId != null} aria-expanded={selectedRequest?.request_id === request.request_id} onClick={() => void inspectRequest(request)}>{request.quote_name || `${request.account_name} quote`}</button></ItemTitle><ItemDescription>{request.account_name} · {currency.format(request.total)} · {request.required_role === "vp" ? "VP" : "Manager"}</ItemDescription></ItemContent>
         {selectedRequest?.request_id === request.request_id && <ItemFooter className="history-inline-preview">{selectedLoadingId ? <Skeleton className="history-preview-skeleton" /> : selected && <div className="history-approval-preview">
+          {request.note && <p className="sales-request-note"><strong>Request:</strong> {request.note}</p>}
           <p className="sales-request-note"><strong>Requested by:</strong> {request.requested_by}</p>
-          <Button type="button" size="sm" variant="outline" onClick={() => void loadSelected()}>Open quote</Button>
-          <ApprovalPanel draft={selected} role={role} request={request} onChanged={updateSelected} onFeedback={setError} />
+          <p className="sales-hint">Open the quote to review its scope and record your decision.</p>
+          <Button type="button" size="sm" variant="outline" disabled={workingId != null} onClick={() => void loadSelected()}>Open quote</Button>
         </div>}</ItemFooter>}
       </Item>)}</ItemGroup>}
     </div></ScrollArea> : <HistoryContent
@@ -206,7 +202,6 @@ export function HistoryPanel({ open, compact, account, currentDraft, role, onOpe
       onInspect={inspect}
       onLoadSelected={loadSelected}
       onRemove={remove}
-      onUpdated={updateSelected}
       filtered={Boolean(query.trim()) || statusFilter !== "all"}
     />}
   </div>;
@@ -257,11 +252,10 @@ interface HistoryContentProps {
   onInspect: (item: HistoryItem) => Promise<void>;
   onLoadSelected: () => Promise<void>;
   onRemove: (item: HistoryItem) => Promise<void>;
-  onUpdated: (draft: DraftOrder) => void;
   filtered?: boolean;
 }
 
-function HistoryContent({ items, selected, diff, loading, selectedLoadingId, workingId, currentDraftId, role, error, onInspect, onLoadSelected, onRemove, onUpdated, filtered }: HistoryContentProps) {
+function HistoryContent({ items, selected, diff, loading, selectedLoadingId, workingId, currentDraftId, role, error, onInspect, onLoadSelected, onRemove, filtered }: HistoryContentProps) {
   return (
     <ScrollArea className="history-scroll">
       <div className="history-content">
@@ -350,7 +344,7 @@ function HistoryContent({ items, selected, diff, loading, selectedLoadingId, wor
                     {loadingHere ? (
                       <Skeleton className="history-preview-skeleton" />
                     ) : selectedHere && diff ? (
-                      <HistoryPreview selected={selected} diff={diff} role={role} working={workingId != null} onLoad={onLoadSelected} onUpdated={onUpdated} />
+                      <HistoryPreview selected={selected} diff={diff} role={role} working={workingId != null} onLoad={onLoadSelected} />
                     ) : null}
                   </ItemFooter>
                 )}
@@ -364,11 +358,10 @@ function HistoryContent({ items, selected, diff, loading, selectedLoadingId, wor
   );
 }
 
-function HistoryPreview({ selected, diff, role, working, onLoad, onUpdated }: { selected: DraftOrder; diff: QuoteDiff; role: ViewRole; working: boolean; onLoad: () => Promise<void>; onUpdated: (draft: DraftOrder) => void }) {
+function HistoryPreview({ selected, diff, role, working, onLoad }: { selected: DraftOrder; diff: QuoteDiff; role: ViewRole; working: boolean; onLoad: () => Promise<void> }) {
   const generated = selected.status === "quote-created";
   return (
     <section className="history-preview" aria-label="Selected quote comparison">
-      {!generated && selected.approval && <ApprovalPanel draft={selected} role={role} onChanged={onUpdated} disabled={working} />}
       <div className="history-total-change">
         <div><span>Current</span><strong>{currency.format(diff.currentTotal)}</strong></div>
         <ArrowRight aria-hidden="true" />

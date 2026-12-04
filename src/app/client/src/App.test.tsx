@@ -950,12 +950,58 @@ describe("App role-scoped agent state", () => {
     fireEvent.click(screen.getByRole("button", { name: "Ask Copilot" }));
 
     await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("ready"));
-    expect(screen.getByTestId("message-count")).toHaveTextContent("1");
+    expect(screen.getByTestId("message-count")).toHaveTextContent("2");
     const streamedRequest = mocks.streamAgent.mock.calls[0]?.[0] as AgentRequest;
     const fallbackRequest = mocks.agentQuery.mock.calls[0]?.[0] as AgentRequest;
     expect(streamedRequest.invocation_id).toBeDefined();
     expect(fallbackRequest.invocation_id).toBe(streamedRequest.invocation_id);
     expect(fallbackRequest).toBe(streamedRequest);
+  });
+
+  it("retains each proposal response when a later quote request replaces its card", async () => {
+    mocks.streamAgent
+      .mockImplementationOnce(async (_request, _signal, onEvent) => {
+        onEvent({ event: "plan", data: { ...quotePlan("ready_for_pdf"), metadata: { summary: "Three rooms with shared imaging." } } });
+      })
+      .mockImplementationOnce(async (_request, _signal, onEvent) => {
+        onEvent({ event: "plan", data: { ...quotePlan("ready"), plan_id: "plan-expansion", metadata: { summary: "Four rooms; the scanner stays at one." } } });
+      });
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("none"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask Copilot" }));
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("ready_for_pdf"));
+    fireEvent.click(screen.getByRole("button", { name: "Ask Copilot" }));
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("ready"));
+
+    expect(within(screen.getByTestId("conversation-copy")).getAllByRole("paragraph").map((node) => node.textContent)).toEqual([
+      "Show account performance", "Three rooms with shared imaging.",
+      "Show account performance", "Four rooms; the scanner stays at one.",
+    ]);
+    expect((mocks.streamAgent.mock.calls[1][0] as AgentRequest).conversation_history).toEqual([
+      { role: "user", content: "Show account performance" },
+      { role: "assistant", content: "Three rooms with shared imaging." },
+    ]);
+  });
+
+  it("does not invent a prepared response during planning or duplicate repeated streamed plan events", async () => {
+    const pending = deferred<void>();
+    mocks.streamAgent.mockImplementationOnce(async (_request, _signal, onEvent) => {
+      onEvent({ event: "plan", data: quotePlan("planning") });
+      await pending.promise;
+      const ready = { ...quotePlan("ready"), metadata: { summary: "The quote option is ready for review." } };
+      onEvent({ event: "plan", data: ready });
+      onEvent({ event: "plan", data: ready });
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("none"));
+    fireEvent.click(screen.getByRole("button", { name: "Ask Copilot" }));
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("planning"));
+    expect(screen.getByTestId("message-count")).toHaveTextContent("1");
+    await act(async () => pending.resolve(undefined));
+    await waitFor(() => expect(screen.getByTestId("plan-status")).toHaveTextContent("ready"));
+    expect(screen.getByTestId("message-count")).toHaveTextContent("2");
+    expect(screen.getAllByText("The quote option is ready for review.")).toHaveLength(1);
   });
 
   describe("flow recovery", () => {

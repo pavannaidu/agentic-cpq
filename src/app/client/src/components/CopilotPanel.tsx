@@ -180,6 +180,7 @@ export function CopilotPanel({
         role={role}
         approvalThreshold={approvalThreshold}
         executionIdentity={executionIdentity}
+        appliedActions={appliedPlan ? undoAction : undefined}
         busy={controlsBusy}
         onSelectScenario={onPlanSelect}
         onConfirm={onPlanConfirm}
@@ -188,7 +189,6 @@ export function CopilotPanel({
         onPlanReload={onPlanReload}
         onEvidence={onEvidence}
       />
-      {appliedPlan && undoAction && <div className="answer-footer">{undoAction}</div>}
     </>
   ) : null;
 
@@ -212,13 +212,13 @@ export function CopilotPanel({
             role={role}
             approvalThreshold={approvalThreshold}
             applied={message.applied}
+            appliedActions={!appliedPlan && lastAppliedMessage?.id === message.id ? undoAction : undefined}
             busy={busy || applyBusy}
             onApply={() => onApply(message.id)}
             onRefresh={() => submit("Update the proposal for the current quote.")}
             onEvidence={onEvidence}
             evidence={message.evidence}
           />
-          {!appliedPlan && lastAppliedMessage?.id === message.id && undoAction && <div className="answer-footer">{undoAction}</div>}
         </div>
       );
     }

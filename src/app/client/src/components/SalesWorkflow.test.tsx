@@ -233,21 +233,6 @@ describe("approval lifecycle", () => {
     expect(screen.getByRole("button", { name: "Review & approve" })).toBeEnabled();
   });
 
-  it("keeps approval comment labels scoped when the same quote is shown in the workspace and History", () => {
-    const pending = order({ approval: { ...APPROVAL, status: "pending", request_id: "req-1", can_request: false, can_decide: true } });
-    render(<>
-      <section aria-label="Workspace approval"><ApprovalPanel draft={pending} role="vp" onChanged={vi.fn()} /></section>
-      <section aria-label="History approval"><ApprovalPanel draft={pending} role="vp" onChanged={vi.fn()} /></section>
-    </>);
-    const workspace = within(screen.getByRole("region", { name: "Workspace approval" }));
-    const history = within(screen.getByRole("region", { name: "History approval" }));
-    const workspaceComment = workspace.getByRole("textbox", { name: "Decision comment" });
-    const historyComment = history.getByRole("textbox", { name: "Decision comment" });
-    expect(workspaceComment.id).not.toBe(historyComment.id);
-    expect(workspace.getByLabelText("Decision comment")).toBe(workspaceComment);
-    expect(history.getByLabelText("Decision comment")).toBe(historyComment);
-  });
-
   it("requires a rejection explanation and submits a VP decision", async () => {
     const reject = vi.spyOn(api, "decideApproval").mockResolvedValue(order({ approval: { ...APPROVAL, status: "rejected", decision_note: "Need delivery confirmation." } }));
     render(<ApprovalPanel draft={order({ approval: { ...APPROVAL, status: "pending", request_id: "req-1", can_decide: true, can_request: false, request_note: "Clinic opening" } })} role="vp" onChanged={vi.fn()} />);
@@ -299,11 +284,13 @@ describe("approval lifecycle", () => {
 });
 
 describe("sales history and customer response", () => {
-  it.each([["desktop", false], ["mobile", true]] as const)("reviews cross-account pending approvals on %s", async (_layout, compact) => {
+  it.each([["desktop", false], ["mobile", true]] as const)("opens cross-account pending approvals in the quote workspace on %s", async (_layout, compact) => {
     const user = userEvent.setup();
     const history = vi.spyOn(api, "history").mockResolvedValue({ items: [] });
     const request: ApprovalRequestItem = { request_id: "req-1", draft_order_id: "draft-other", account_id: "other", account_name: "Oak Dental", quote_name: "Oak expansion", total: 95_000, required_role: "vp", status: "pending", requested_at: "2026-12-01", requested_by: "seller@example.com", note: "Opening date commitment", can_decide: true, draft_version: 7 };
     const queue = vi.spyOn(api, "approvalRequests").mockResolvedValue({ items: [request], allowed_roles: ["vp"] });
+    const decide = vi.spyOn(api, "decideApproval");
+    const requestApproval = vi.spyOn(api, "requestApproval");
     vi.spyOn(api, "getDraft").mockResolvedValue(order({ draft_order_id: "draft-other", account_id: "other", version: 7, approval: { ...APPROVAL, status: "pending", request_id: "req-1", can_decide: true, can_request: false } }));
     const onLoadDraft = vi.fn().mockResolvedValue(undefined);
     const onOpenChange = vi.fn();
@@ -321,14 +308,18 @@ describe("sales history and customer response", () => {
     expect(screen.getByRole("dialog", { name: "History" })).toHaveAccessibleDescription("Pending approvals · All accounts");
     expect(queue).toHaveBeenCalledWith("vp");
     fireEvent.click(screen.getByRole("button", { name: "Oak expansion" }));
-    const approve = await screen.findByRole("button", { name: "Approve" });
-    const openQuote = screen.getByRole("button", { name: "Open quote" });
-    expect(openQuote.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(approve).toBeEnabled();
+    const openQuote = await screen.findByRole("button", { name: "Open quote" });
+    expect(openQuote).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Request changes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Decision comment" })).not.toBeInTheDocument();
     expect(screen.getByText("Opening date commitment")).toBeInTheDocument();
     fireEvent.click(openQuote);
     await waitFor(() => expect(onLoadDraft).toHaveBeenCalledWith(expect.objectContaining({ draft_order_id: "draft-other", account_id: "other" })));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(decide).not.toHaveBeenCalled();
+    expect(requestApproval).not.toHaveBeenCalled();
   });
 
   it("records acceptance and exposes the accepted order handoff", async () => {

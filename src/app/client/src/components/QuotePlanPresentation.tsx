@@ -17,6 +17,7 @@ import {
 } from "@databricks/appkit-ui/react";
 import { Check, RefreshCw, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { evidenceFromRecommendation } from "../domain";
 import type { DraftLineItem, Evidence, QuotePlan, QuoteScenario, Recommendation, ViewRole } from "../types";
 import { AgentProgress } from "./AgentProgress";
@@ -29,6 +30,7 @@ interface QuotePlanPresentationProps {
   role: ViewRole;
   approvalThreshold?: number;
   executionIdentity?: string;
+  appliedActions?: ReactNode;
   busy?: boolean;
   onSelectScenario: (scenarioId: string) => Promise<void>;
   onConfirm: () => Promise<void>;
@@ -45,6 +47,7 @@ export function QuotePlanPresentation({
   role,
   approvalThreshold,
   executionIdentity,
+  appliedActions,
   busy,
   onSelectScenario,
   onConfirm,
@@ -197,6 +200,7 @@ export function QuotePlanPresentation({
               : scenarios.length > 1
                 ? "Select an option to review its quote impact."
                 : metadataText(plan, "message") || "Ask Genie to update this plan."}
+            {applied && appliedActions}
           </AlertDescription>
         </Alert>
       ) : (
@@ -210,6 +214,7 @@ export function QuotePlanPresentation({
           requiresApproval={selected?.requires_approval}
           applied={applied}
           authoritativeApplied={applied}
+          appliedActions={appliedActions}
           busy={busy}
           forceStale={applied ? false : stale}
           primaryActionLabel="Confirm & apply"

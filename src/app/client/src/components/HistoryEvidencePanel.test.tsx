@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import type { DraftLineItem, DraftOrder, Evidence, HistoryItem } from "../types";
+import { ApprovalPanel } from "./ApprovalPanel";
 import { EvidencePanel } from "./EvidencePanel";
 import { HistoryPanel } from "./HistoryPanel";
 
@@ -119,6 +120,49 @@ describe("HistoryPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close history" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps the workspace as the only approval form when previewing the same pending draft", async () => {
+    const pending = draft({
+      approval: { status: "pending", required_role: "vp", request_id: "request-1", can_decide: true, can_request: false },
+    });
+    vi.spyOn(api, "history").mockResolvedValue({ items: [{
+      draft_order_id: pending.draft_order_id, status: pending.status, grand_total: pending.grand_total,
+      line_count: pending.line_items.length, revision_number: 2, approval_status: "pending",
+    }] });
+    vi.spyOn(api, "getDraft").mockResolvedValue(pending);
+
+    render(<>
+      <ApprovalPanel draft={pending} role="vp" onChanged={vi.fn()} />
+      <HistoryPanel open compact={false} account={{ account_id: "account-1", name: "River Dental" }}
+        currentDraft={pending} role="vp" onOpenChange={vi.fn()} onLoadDraft={vi.fn(async () => undefined)} />
+    </>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Draft · Rev 2" }));
+    const preview = await screen.findByRole("region", { name: "Selected quote comparison" });
+    expect(within(preview).getByRole("button", { name: "Load draft" })).toBeEnabled();
+    expect(within(preview).queryByRole("textbox", { name: "Decision comment" })).not.toBeInTheDocument();
+    expect(within(preview).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(document.querySelectorAll("textarea")).toHaveLength(1);
+  });
+
+  it("keeps History open if loading the selected quote fails", async () => {
+    const selected = draft({ draft_order_id: "draft-selected" });
+    const onOpenChange = vi.fn();
+    const onLoadDraft = vi.fn().mockRejectedValue(new Error("The quote could not be loaded."));
+    vi.spyOn(api, "history").mockResolvedValue({ items: [{
+      draft_order_id: selected.draft_order_id, status: selected.status, grand_total: selected.grand_total,
+      line_count: selected.line_items.length, revision_number: 2,
+    }] });
+    vi.spyOn(api, "getDraft").mockResolvedValue(selected);
+
+    render(<HistoryPanel open compact={false} account={{ account_id: "account-1", name: "River Dental" }}
+      currentDraft={draft()} role="seller" onOpenChange={onOpenChange} onLoadDraft={onLoadDraft} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Draft · Rev 2" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Load draft" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The quote could not be loaded.");
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(screen.getByRole("button", { name: "Load draft" })).toBeEnabled();
   });
 });
 

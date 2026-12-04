@@ -20,6 +20,7 @@ import {
   Separator,
 } from "@databricks/appkit-ui/react";
 import { Check, FileSearch, RefreshCw, TriangleAlert } from "lucide-react";
+import type { ReactNode } from "react";
 import { computeQuoteDiff, currency, lineTotal, QUOTE_APPROVAL_THRESHOLD } from "../domain";
 import type { DraftLineItem, Evidence, Recommendation, ViewRole } from "../types";
 
@@ -33,6 +34,7 @@ interface RecommendationCardProps {
   requiresApproval?: boolean;
   applied?: boolean;
   authoritativeApplied?: boolean;
+  appliedActions?: ReactNode;
   busy?: boolean;
   forceStale?: boolean;
   primaryActionLabel?: string;
@@ -54,6 +56,7 @@ export function RecommendationCard({
   requiresApproval,
   applied,
   authoritativeApplied,
+  appliedActions,
   busy,
   forceStale,
   primaryActionLabel,
@@ -198,6 +201,7 @@ export function RecommendationCard({
         <Button variant="outline" onClick={() => onEvidence(evidence)}>
           <FileSearch aria-hidden="true" /> Details
         </Button>
+        {appliedAndCurrent && appliedActions}
       </CardFooter>
     </Card>
   );
